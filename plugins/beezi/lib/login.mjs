@@ -1,5 +1,5 @@
-import { recordLoginFailure } from './telemetry-auth.mjs';
-import { AUTH_REASONS } from './diagnostics.mjs';
+import { recordLoginFailure, recordLastAuthState } from './telemetry-auth.mjs';
+import { AUTH_REASONS, AUTH_STATES } from './diagnostics.mjs';
 import { currentSessionWorkspace, resolveTargets } from './workspace.mjs';
 // A DEFAULT import, not a named one: tools/hermetic-env.mjs patches the child_process object, and
 // a named binding is snapshotted at instantiation and bypasses that guard entirely.
@@ -15,11 +15,12 @@ import { startLoopback } from './loopback.mjs';
 import { whoami } from './whoami.mjs';
 import { getAuthentication } from './token.mjs';
 import { syncAccountIfNeeded } from './account-sync.mjs';
+import { writeSessionStartCache } from './session-start-upload.mjs';
 import { machineHeaders } from './machine-identity.mjs';
 import { fetchCompat, makeAbortController } from './fetch-compat.mjs';
 import {
   AccountStatus, addAccount, findByEmail, getAccount,
-  getDefaultKey, listAccounts, newAccountKey, updateAccount,
+  getDefaultKey, listAccounts, newAccountKey, rowSessionFields, updateAccount,
 } from './accounts.mjs';
 
 // The browser PKCE flow that links a Beezi account to this machine. It lives in lib because two
@@ -157,7 +158,7 @@ export async function unlinkMachine(session) {
   try {
     const res = await fetchCompat(`${apiBase()}${ENDPOINTS.machine}`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${session.token}`, ...machineHeaders(session.clientId) },
+      headers: { Authorization: `Bearer ${session.token}`, ...machineHeaders(session.clientId, session) },
       signal: controller.signal,
     });
     return res.ok || res.status === 401 || res.status === 403;
@@ -235,9 +236,7 @@ async function sessionFor(row, deps) {
   return {
     token: auth.accessToken,
     clientId: auth.clientId == null ? orDefault(row.clientId, null) : auth.clientId,
-    tenants: Array.isArray(row.tenants) ? row.tenants : null,
-    newFolders: row.newFolders != null && typeof row.newFolders === 'object' ? row.newFolders : null,
-    workspaceRules: Array.isArray(row.workspaceRules) ? row.workspaceRules : [],
+    ...rowSessionFields(row),
     // Only a per-workspace clone sets it; the row's web-side tenantId never scopes a request.
     tenantId: null,
   };
@@ -300,9 +299,21 @@ async function resolveAnonymousRows(d, base) {
       await updateAccount(row.key, {
         email: probe.who.email, name: probe.who.name,
         tenantId: probe.who.tenantId, tenantName: probe.who.tenantName, tenants: probe.who.tenants,
+        anonymization: probe.who.anonymization,
       }, d);
     } catch { /* best-effort: the branch table still runs, it just cannot match this row */ }
   }
+}
+
+// `session` carrying the workspace list and anonymization block whoami answered, else the ones `row` stored.
+function withIdentity(session, row, who) {
+  const answer = orDefault(who, {});
+  const stored = orDefault(row, {});
+  return {
+    ...session,
+    tenants: orDefault(answer.tenants, orDefault(stored.tenants, null)),
+    anonymization: orDefault(answer.anonymization, orDefault(stored.anonymization, null)),
+  };
 }
 
 // S's rule: one check-in per current target. A whoami without tenants keeps the stored list, so an
@@ -320,6 +331,24 @@ async function checkInTargets(d, key, row, tenants, session, options) {
     const target = resolved.multi ? { ...session, tenantId } : session;
     try { await d.syncAccountIfNeeded(key, target, options); } catch { /* best-effort */ }
   }
+}
+
+// SessionStart prints a "link was rejected" line from the upload worker's last cached whoami verdict
+// (accounts/<key>/session-start.json). A sign-in that just proved the link good must not leave the
+// next start telling the user to sign in again, so both re-login branches set the verdict back to
+// ok, under the client the account now reports with. `checkedAt` is left alone: it is the worker's
+// record of when it last asked, and moving it would let the worker skip a session marked before
+// this login. Best-effort; never throws (writeSessionStartCache does not).
+function clearCachedRefusal(key, clientId) {
+  writeSessionStartCache(key, { verdict: 'ok', clientId: orDefault(clientId, null) });
+}
+
+// SessionStart reads the account's last recorded authentication BEFORE that cache: a dead grant
+// leaves `reauth_required` there (the worker's renewal, or this flow's own read of the old
+// credentials), and the stored credentials just replaced it. Recorded through the token module's
+// one writer of that file; best-effort, it never throws.
+function recordReady(key) {
+  try { recordLastAuthState(key, AUTH_STATES.READY, AUTH_REASONS.OK); } catch { /* best-effort */ }
 }
 
 /**
@@ -409,25 +438,27 @@ async function performGuardedLogin(deps) {
     // state could not produce a token at all — and still falls through to be re-armed.
     const stillValid = probe.state === 'valid' ? probe.who : null;
     if (probe.state === 'valid' || (probe.state === 'unknown' && existing !== null)) {
-      try { await d.unlinkMachine(newSession); } catch { /* best-effort */ }
-      // Same-identity re-login: refresh the cached tracking policy (trackingMode /
-      // backfillCompleted) so the backfill step that follows acts on current facts. The identity
+      try { await d.unlinkMachine(withIdentity(newSession, existingByEmail, who)); } catch { /* best-effort */ }
+      // Same-identity re-login: refresh the cached tracking policy (trackingMode) so the steps
+      // that follow act on current facts. The identity
       // stays the STORED client's — nothing about this account's link changed. recordWhoami is a
       // no-op on a null answer, so an unreachable portal leaves the cached policy alone.
       try { recordWhoami(existingByEmail.key, stillValid, existing.clientId); } catch { /* best-effort */ }
       // Stores the probe's workspace list so a join made since session start reaches joined and the upload.
       if (stillValid) {
+        clearCachedRefusal(existingByEmail.key, existing.clientId);
         try {
           await updateAccount(existingByEmail.key, {
             email: stillValid.email, name: stillValid.name,
             tenantId: stillValid.tenantId, tenantName: stillValid.tenantName, tenants: stillValid.tenants,
+            anonymization: stillValid.anonymization,
           }, d);
         } catch { /* best-effort */ }
       }
       // Check the account in, UNFORCED (G-2-1). A re-login on an unchanged machine is not news:
       // the payload hash still gates it, so this only refreshes last_seen_at once a week rather
       // than posting on every login a user runs to read their status back.
-      await checkInTargets(d, existingByEmail.key, existingByEmail, answer.tenants, existing, {});
+      await checkInTargets(d, existingByEmail.key, existingByEmail, answer.tenants, withIdentity(existing, existingByEmail, who), {});
       return finish('already-linked', existingByEmail.key, existingByEmail, null);
     }
   }
@@ -440,14 +471,16 @@ async function performGuardedLogin(deps) {
     await updateAccount(existingByEmail.key, {
       status: AccountStatus.LINKED, clientId: fresh.client_id,
       name: answer.name, tenantId: answer.tenantId, tenantName: answer.tenantName,
-      tenants: answer.tenants,
+      tenants: answer.tenants, anonymization: answer.anonymization,
     }, d);
     // The new client id is what the account's reports will carry from here, so the tracking state
     // has to bind to it — a state still naming the dead client reads as another login's.
     try { recordWhoami(existingByEmail.key, who, fresh.client_id); } catch { /* best-effort */ }
+    clearCachedRefusal(existingByEmail.key, fresh.client_id);
+    recordReady(existingByEmail.key);
     // FORCED: this account has been unable to report for as long as its grant was dead, so its
     // marker describes a check-in the server may never have seen.
-    await checkInTargets(d, existingByEmail.key, existingByEmail, answer.tenants, newSession, { force: true });
+    await checkInTargets(d, existingByEmail.key, existingByEmail, answer.tenants, withIdentity(newSession, existingByEmail, who), { force: true });
     return finish('relinked', existingByEmail.key, await getAccount(existingByEmail.key, d), relinkedIn);
   }
 
@@ -463,13 +496,14 @@ async function performGuardedLogin(deps) {
   await addAccount({
     key, email, name: answer.name,
     tenantId: answer.tenantId, tenantName: answer.tenantName, tenants: answer.tenants,
-    clientId: fresh.client_id,
+    anonymization: answer.anonymization, clientId: fresh.client_id,
   }, d);
-  // markLinked stamps linkedAt BEFORE anything can be tracked under this account — the backfill
-  // uses that instant to skip transcripts live tracking already owns. Nothing is cleared first:
+  // markLinked stamps linkedAt BEFORE anything can be tracked under this account — the history run
+  // uses that instant to split past sessions from live ones. Nothing is cleared first:
   // the key was minted three lines up, so the account directory the keyed layout gives it is
   // empty by construction and no previous login's ledger or policy can be in it.
   try { markLinked(key); } catch { /* best-effort */ }
+  recordReady(key);
   if (who) {
     try { recordWhoami(key, who, fresh.client_id); } catch { /* best-effort */ }
   }
@@ -480,7 +514,7 @@ async function performGuardedLogin(deps) {
   //
   // It lives in performLogin rather than in scripts/login.mjs because this function is the shared
   // entry for both the CLI script and the `beezi_login` MCP tool.
-  await checkInTargets(d, key, null, answer.tenants, newSession, { force: true });
+  await checkInTargets(d, key, null, answer.tenants, withIdentity(newSession, null, who), { force: true });
   // apiBase travels with every outcome: a machine signed in against the wrong BEEZI_API_URL is
   // exactly the case this field exists to make visible.
   return finish('linked', key, await getAccount(key, d), storedIn);

@@ -10,7 +10,7 @@ import { linkedSessions as _linkedSessions, getDefaultKey as _getDefaultKey } fr
 import { runCheckpoint as _runCheckpoint, flushQueue as _flushQueue } from './checkpoint.mjs';
 import { readChatgptAuth as _readChatgptAuth } from './chatgpt-auth.mjs';
 import { readBillingConfig as _readBillingConfig } from './billing-config.mjs';
-import { buildAccountSyncPayload, accountSyncPath } from './account-sync.mjs';
+import { buildAccountSyncPayload, accountSyncPath, checkInBody } from './account-sync.mjs';
 import { listAllRollouts as _listAllRollouts } from './transcript-index-codex.mjs';
 import { acquireLock as _acquireLock, runLock, locksDir, inspectLock } from './single-instance-lock.mjs';
 import {
@@ -31,12 +31,7 @@ import {
 import {
   loadLedger as _loadLedger,
   saveLedger as _saveLedger,
-  isImported,
   markImported,
-  markUnreadable,
-  wasUnreadable,
-  markComplete,
-  isComplete,
   ledgerDelivered,
   recordSubagentLines,
   subagentLinesFor,
@@ -47,8 +42,6 @@ import {
 } from './subagent-codex.mjs';
 import {
   flushBackfillChunks as _flushBackfillChunks,
-  completeBackfill as _completeBackfill,
-  planChunks,
   BackfillSessionStatus,
   BackfillHalt,
   MAX_BODY_BYTES,
@@ -57,27 +50,29 @@ import {
 import { computeSessionTimeline as _computeSessionTimeline } from './session-timeline-codex.mjs';
 import { postSessionError as _postSessionError } from './session-error-report.mjs';
 import { resolveTranscriptByCwd } from './transcript-codex.mjs';
+import { lastUsageLine as _lastUsageLine, hasUsage as _hasUsage } from './delta-codex.mjs';
 import { whoami as _whoami } from './whoami.mjs';
-import { credentialsFile, stateDir, beeziCodexHome } from './paths.mjs';
+import { stateDir, beeziCodexHome, queueDir } from './paths.mjs';
+import { postableQueueNames } from './workspace-queue.mjs';
+import { withUploadLock as _withUploadLock } from './upload-lock.mjs';
+import { maybeSpawnUploadWorker as _maybeSpawnUploadWorker } from './upload-trigger.mjs';
+import { readUploadStatus as _readUploadStatus, workerWillRetry, workerRetryFailing } from './upload-worker.mjs';
 import { readJson } from './fs-store.mjs';
 import { isMultiTenant, tenantsOf } from './workspace.mjs';
-import { createRouteContext, planSessionRoutes, waitingRoutes, rulesOf } from './workspace-rules.mjs';
+import { createRouteContext, planSessionRoutes, rulesOf } from './workspace-rules.mjs';
 import {
   readTrackingState,
   matchesIdentity,
   isLiveTrackingAllowed,
   isTenantDark,
-  markBackfillCompleted,
   recordWhoami,
-  linkedAtMs as _linkedAtMs,
+  workspaceLinkMs,
   TrackingMode,
 } from './tracking.mjs';
-import { UserError } from './friendly-error.mjs';
 import { orDefault } from './compat.mjs';
-
-// A rollout this big is read several times over (segments, timeline, head reads) and would put
-// the process into the hundreds of MB. Report it rather than let node die mid-run.
-const MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
+import { ANONYMIZATION_UNKNOWN, anonymizationFor, withBlock } from './anonymization.mjs';
+import { zstdSupported, isCompressedRolloutName } from './rollout-file.mjs';
+import { createTranscriptMemo } from './transcript-memo-codex.mjs';
 
 // Error posts are single small upserts, so a little parallelism is free — but not unbounded,
 // or a 200-session run opens 200 sockets at once.
@@ -99,29 +94,17 @@ const ACTIVE_SESSION_WINDOW_MS = 30 * 60 * 1000;
 // than replace them. So the fill only touches sessions that started after it shipped.
 const CHILD_FILL_SINCE_MS = Date.parse('2026-09-11T00:00:00Z');
 
-// How far back either history path will reach. A rollout older than this is never uploaded, in
-// EITHER mode — the one-time import and the repair pass share the window so a session cannot be
-// in scope for one command and out of scope for the other.
-//
-// This is deliberately NOT expressed as a default `--since`: `shouldFinalize` treats a non-null
-// `sinceMs` as a scoped run and refuses to seal, so defaulting it would leave every login's pull
-// permanently unfinalized. It is policy, applied in the candidate loop, and it stacks with an
-// explicit `--since` rather than replacing it (two independent skips give `max(sinceMs, cutoff)`).
+// How far back a history run reaches: the candidate loop counts an older rollout as `tooOld` and never uploads it.
 export const MAX_SESSION_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
-const SINCE_FORMAT = /^\d{4}-\d{2}-\d{2}$/;
-
-// The repeatable repair pass (G-3-3). Everything that differs from the one-time import hangs off
-// this one value: it never seals, it consults /sessions/coverage instead of local cursors, it
-// drains the durable queue first, and it flushes to the tracking-policy-aware sync route.
-export const SYNC_MODE = 'sync';
+// Which side of a workspace's link time a run takes: every session, only past ones, or only live ones.
+export const HistoryScope = Object.freeze({ ALL: 'all', PAST: 'past', LIVE: 'live' });
 
 /**
  * What `reason: 'no-token'` means when the run was scoped to ONE account, and the one phrasing of
- * it — scripts/sync.mjs and scripts/backfill.mjs both print it, and a second spelling would leave
- * the sync skill relaying a sentence one of them no longer says.
+ * it — lib/history-cli.mjs prints it for scripts/sync.mjs.
  *
- * It is NOT "this machine is not linked", which is what both scripts used to print here. With a key
+ * It is NOT "this machine is not linked", which is what sync used to print here. With a key
  * in hand the caller has already resolved it against the index (resolveAccountRef, or sync's own
  * filter over the linked rows), so the account EXISTS — auditSession returned null because
  * linkedSessions() could not produce a token for it. On a machine with a second account linked and
@@ -130,11 +113,8 @@ export const SYNC_MODE = 'sync';
 export const ACCOUNT_TOKEN_UNUSABLE =
   'Beezi: could not use the saved credentials for that account. Sign in to Beezi again as it (the login skill).';
 
-// ONE run lock for BOTH modes, deliberately sharing a name: an import and a repair pass replaying
-// the same machine's rollouts at the same time would hand the server two differently-partitioned
-// copies of the same lines. R3 puts the backfill's one-time seal under a run lock; the repair pass
-// has no seal but the same overlap hazard, so it takes the same lock. R-numbers cite
-// docs/plans/2026-09-10-sections/REVIEW.md.
+// One run lock per machine: two history runs replaying the same rollouts at once would hand the
+// server two differently-partitioned copies of the same lines.
 export const HISTORY_RUN_LOCK = 'backfill';
 
 // Rank 1 (run). NOT a session lock: session locks are rank 2 and the checkpoint transaction takes
@@ -145,27 +125,6 @@ export const HISTORY_RUN_LOCK = 'backfill';
 // cannot rescue a lease that expires mid-request, so the lease is set above the slowest single
 // step this run can take and renewed on top of that.
 export const RUN_LEASE_MS = 10 * 60 * 1000;
-
-// Same shape as lib/billing-capture.mjs: a plain loop, `argv[++i]` for valued flags, UserError for
-// anything malformed so the script surfaces it verbatim.
-export function parseArgs(argv) {
-  const out = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const flag = argv[i];
-    if (flag === '--force') out.force = true;
-    else if (flag === '--dry-run') out.dryRun = true;
-    else if (flag === '--since') out.since = argv[++i];
-    else if (flag === '--via') out.via = argv[++i];
-  }
-  if (out.since != null) {
-    const since = String(out.since);
-    if (!SINCE_FORMAT.test(since) || Number.isNaN(Date.parse(since))) {
-      throw new UserError('Beezi: --since expects a date like 2026-01-31.');
-    }
-    out.sinceMs = Date.parse(since);
-  }
-  return out;
-}
 
 // The session this command is running inside. It is already tracked, and its hooks own
 // ~/.beezi-codex/state/<id>.json concurrently — auditing it would race them over the cursor.
@@ -188,23 +147,24 @@ function liveSession(deps) {
   }
 }
 
-// When live tracking is on, everything after the machine link was (or will be) tracked live —
-// re-sending it through the audit would re-segment the same transcript lines on different
-// boundaries once the per-session cursor has been pruned, and double-count the spend.
-//
-// The link instant comes from tracking.json, stamped by login. The credentials file's mtime stays
-// as the fallback for links made before the stamp existed — but it is only written by the
-// plaintext fallback store, so on a keyring machine (CredMan, Keychain, secret-tool) it does not
-// exist and this returns null; the per-session cursor check in runAudit covers that hole.
-function linkedAtMs(key, deps) {
-  const stamped = _linkedAtMs(key, deps);
-  if (stamped != null) return stamped;
-  const statImpl = orDefault(deps.statImpl, (p) => fs.statSync(p));
+// A rollout's start time, or null when it cannot be read.
+function startedMsOf(startedAtOf, transcriptPath) {
   try {
-    return orDefault(statImpl(credentialsFile(key)).mtimeMs, null);
+    const ms = startedAtOf(transcriptPath);
+    return Number.isFinite(ms) ? ms : null;
   } catch {
     return null;
   }
+}
+
+function idSet(ids) {
+  if (ids == null) return null;
+  return ids instanceof Set ? ids : new Set(ids);
+}
+
+function listedEntry(entry, startedAtOf) {
+  const startedMs = startedMsOf(startedAtOf, entry.transcriptPath);
+  return { sessionId: entry.sessionId, startedMs: startedMs == null ? entry.mtimeMs : startedMs, mtimeMs: entry.mtimeMs, cwd: orDefault(entry.cwd, null) };
 }
 
 /**
@@ -233,9 +193,6 @@ async function auditSession(deps, options) {
   return orDefault(chosen, sessions[0]);
 }
 
-// A persisted state cursor > 0 is direct evidence the live hooks already reported this session.
-// Only trustworthy on a LIVE-mode tenant: under dark mode the hooks advanced cursors while the
-// server 403-dropped every report, so there the cursor means the opposite — never delivered.
 // The sync's subagent fill: keep a child's reports only when Beezi is missing some of them.
 //
 // Parent coverage cannot answer for children, so this asks the ledger what THIS account's history
@@ -262,9 +219,8 @@ function fillSubagents(reports, entry, startCursor, ledger, result, startedAtOf)
   if (maxLine.size === 0) return;
   let canonical = startCursor === 0;
   if (!canonical) {
-    let startedAt = null;
-    try { startedAt = startedAtOf(entry.transcriptPath); } catch { startedAt = null; }
-    canonical = Number.isFinite(startedAt) && startedAt >= CHILD_FILL_SINCE_MS;
+    const startedAt = startedMsOf(startedAtOf, entry.transcriptPath);
+    canonical = startedAt != null && startedAt >= CHILD_FILL_SINCE_MS;
   }
   const delivered = subagentLinesFor(ledger, entry.sessionId);
   const drop = new Set();
@@ -289,6 +245,7 @@ function subagentLinesOf(reports) {
   return lines;
 }
 
+// The hooks' persisted cursor for a session, 0 when none: decideReplay reads a positive one as a possible gap.
 function liveCursorOf(sessionId, deps) {
   const read = orDefault(deps.readStateImpl, (id) => readJson(path.join(stateDir(), `${id}.json`), null));
   const state = read(sessionId);
@@ -315,53 +272,17 @@ async function mapLimited(items, limit, worker) {
   await Promise.all(runners);
 }
 
-// Seal only when a re-run could not improve the outcome, and only when the run covered
-// everything: any retryable failure, unattributable chunk, whole-chunk rejection, halt or scope
-// flag leaves the pull open. Per-item errors[] (unconnected repos on platform tenants) and
-// oversize/unreadable transcripts deliberately do NOT block — a re-run cannot help them, and
-// blocking would deadlock the seal forever.
-export function shouldFinalize(result, options = {}) {
-  if (!result.ok) return false;
-  // The repair pass NEVER seals, in either direction. Sealing the one-time pull from the command a
-  // user runs to repair history would lock them out of the very command they just ran, and R2
-  // forbids a historical replay from sealing or reopening the one-time backfill at all.
-  if (options.mode === SYNC_MODE) return false;
-  if (options.dryRun === true) return false;
-  if (options.sinceMs != null) return false;
-  if (result.halt !== null) return false;
-  if (result.reportsFailed > 0) return false;
-  if (result.unattributed > 0) return false;
-  if (result.permanentRejections > 0) return false;
-  // A transcript we could not read is a retryable failure like any other, and sealing over it
-  // loses that session for good — the seal is one-time per account and tool, and --force skips
-  // only the LOCAL caches, never the server's verdict. So the first failure holds the pull open.
-  //
-  // Only the FIRST failure, though: a permission error is indistinguishable from transient I/O at
-  // the call site, so gating on every occurrence would let one permanently unreadable file block
-  // the seal forever and tell the user to re-run login on a loop.
-  //
-  // `empty` and `noRemote` never block: the first has nothing to upload, and the second can never
-  // succeed (a rollout with no recorded cwd will have none on the next run either).
-  if (result.retriableUnreadable > 0) return false;
-  // Repos still waiting for a rule may yet be routed here, so the one-time pull stays open for them.
-  if (result.routeDeferred > 0) return false;
-  // A workspace this run routed no session to has nothing from this machine to seal over; sealing
-  // it would close the pull on another machine that holds its history.
-  if (result.nothingRouted === true) return false;
-  return true;
-}
-
 // Routes every past session of a multi-workspace account (its rule, else New folders) and lists, in row order, the workspaces any route or any rule reaches.
 // A rule's workspace is run even when no session route reaches it: a segment in its repo or folder routes there (runAudit keeps such sessions in).
-// markWaiting sets `waiting` on the routes waitingRoutes finds (New folders: Ask me only), the only ones that hold a seal.
-// `row` should be a linkedSessions() session: waitingRoutes binds the ledgers it reads to row.clientId.
-export function planWorkspaceRuns(row, { markWaiting = false } = {}) {
-  const entries = _listAllRollouts();
-  const ctx = createRouteContext();
-  const routes = planSessionRoutes(row, entries, ctx);
-  if (markWaiting) {
-    for (const sessionId of waitingRoutes(row, entries, ctx, { routes }).keys()) routes.get(sessionId).waiting = true;
-  }
+export function planWorkspaceRuns(row, { listRollouts = _listAllRollouts } = {}) {
+  // Compressed rollouts this Node cannot read come back too (`compressed: true`, no cwd): they have no
+  // route, so they are set aside and COUNTED here, once for the whole account, for the caller to
+  // print. runAudit skips them when it is handed routes. `scanned` includes them, as runAudit's does.
+  const listed = listRollouts({ includeBlind: true });
+  const entries = listed.filter((e) => e.compressed !== true);
+  const ageCutoffMs = Date.now() - MAX_SESSION_AGE_MS;
+  const compressedUnsupported = listed.filter((e) => e.compressed === true && e.mtimeMs >= ageCutoffMs).length;
+  const routes = planSessionRoutes(row, entries, createRouteContext());
   const counts = { rule: 0, 'new-folders': 0, none: 0, pending: 0 };
   const reached = new Set();
   for (const route of routes.values()) {
@@ -369,10 +290,9 @@ export function planWorkspaceRuns(row, { markWaiting = false } = {}) {
     for (const id of route.tenantIds) reached.add(id);
   }
   for (const rule of rulesOf(row)) for (const id of rule.tenantIds) reached.add(id);
-  // A workspace no route or rule reaches is never run; one only a rule reaches seals only once a
-  // run routes it a session (runAudit's nothingRouted).
+  // A workspace no route or rule reaches is never run.
   const tenantIds = (tenantsOf(row) || []).map((t) => t.id).filter((id) => reached.has(id));
-  return { scanned: entries.length, routes, counts, tenantIds };
+  return { scanned: listed.length, routes, counts, tenantIds, compressedUnsupported };
 }
 
 // A one-workspace account's Don't-track sessions, from a planWorkspaceRuns plan.
@@ -385,16 +305,17 @@ function noteRecent(result, entry) {
   if (typeof entry.transcriptPath === 'string') result.recent.push({ sessionId: entry.sessionId, path: entry.transcriptPath });
 }
 
-// Backfill every past Codex session on this machine into Beezi via the chunked backfill route,
-// then seal the one-time pull. Timelines ride IN the chunk payload (the tracking-gated standalone
-// timeline route is unreachable for audit tenants); only rate-limit error reports remain a
+// Sync past Codex sessions on this machine into Beezi (G-3-3): drain the durable queue (under the
+// upload worker's lock, before the history lock — or, with `options.drainQueue === false`, the MCP
+// watcher's pass, not at all: a queue holding a report defers the run to the worker), ask
+// /sessions/coverage how far each session already reaches, and send only what lies past it through
+// the tracking-policy-aware sync route. Timelines ride IN the chunk payload (the tracking-gated
+// standalone timeline route is unreachable for audit tenants); only rate-limit error reports remain a
 // live-only follow-up — and only for sessions the server judged accepted, so a failed session
 // stays fully retryable.
 //
 // ONE ACCOUNT per run, named by `options.key` and defaulting to the default account — see
-// auditSession. It travels in `options` beside `mode`, `force` and `since` rather than as a
-// positional argument because it is the same kind of thing they are: a caller-driven choice,
-// parsed off argv, not a seam.
+// auditSession.
 //
 // A multi-workspace account runs once per workspace: `options.tenantId` names it (without one the
 // run returns `workspace-required`), and `options.sessionRoutes` (planWorkspaceRuns().routes, or
@@ -405,18 +326,21 @@ export function createRunCache(deps = {}) {
 }
 
 export async function runAudit(deps = {}, options = {}) {
+  // The account, its gates and the drain, BEFORE the history lock (see prepareAudit).
+  const prepared = await prepareAudit(deps, options);
+  if (prepared.stop) return prepared.stop;
   const acquire = orDefault(deps.acquireLockImpl, _acquireLock);
   let lock;
   try {
     lock = acquire(runLock(HISTORY_RUN_LOCK), { leaseMs: RUN_LEASE_MS });
   } catch (error) {
-    const failed = emptyAuditResult(options);
+    const failed = emptyAuditResult();
     failed.reason = 'lock-failed';
     failed.lastError = orDefault((error || {}).message, 'could not take the history run lock');
     return failed;
   }
   if (!lock.ok) {
-    const refused = emptyAuditResult(options);
+    const refused = emptyAuditResult();
     // 'lock-order' is NOT a busy lock. The lock module's header is explicit: it is a defect in this
     // process's own acquisition sequence and retrying it will fail forever, so it is surfaced as an
     // error. 'held' and 'contended' are transient and mean a real concurrent run — a benign skip.
@@ -436,39 +360,47 @@ export async function runAudit(deps = {}, options = {}) {
     catch (error) { if (error.code !== 'ENOENT') throw error; names = []; }
     for (const name of names.filter(n => n.startsWith('session-') && n.endsWith('.lock'))) {
       const seen = inspectLock({ name, kind: 'session', file: path.join(locksDir(), name) });
-      if (seen.held && !seen.takeoverReady) return { ...emptyAuditResult(options), ok: true, reason: 'active-writer' };
+      if (seen.held && !seen.takeoverReady) return { ...emptyAuditResult(), ok: true, reason: 'active-writer' };
     }
-    return await runAuditLocked(lock.handle, deps, options);
+    // The drain ran outside this lock, so a hook could queue a report between the two: one this
+    // run's coverage answer would be stale by. Under the lock no new checkpoint starts, so a report
+    // that was not on disk before the drain and is on disk now stops the run here, for the worker.
+    let late;
+    try { late = postableQueueNames(prepared.key).filter((name) => !prepared.beforeDrain.has(name)); }
+    catch (error) { return { ...prepared.result, ok: true, reason: 'pending-unreadable', lastError: error.message }; }
+    if (late.length > 0) {
+      startUploadWorker(deps);
+      return { ...prepared.result, ok: true, reason: 'pending-not-drained', lastError: 'reports were queued after the drain' };
+    }
+    return await runAuditLocked(lock.handle, deps, options, prepared);
   } finally {
-    // The release verdict is not swallowed silently by accident: a 'lost' release means the run
-    // executed while another party owned the lock, and the seal path already re-checks ownership
-    // with verify() before committing anything irreversible.
     try { lock.handle.release(); } catch { /* best-effort */ }
   }
 }
 
+// Held in full: a replayable stored prefix reaches the rollout's last usage line (an unreadable rollout never is).
+function heldInFull(entry, verdict, lastUsageLine) {
+  if (verdict.decision !== ReplayDecision.REPLAY || !(verdict.stored > 0)) return false;
+  const last = lastUsageLine(entry.transcriptPath);
+  return typeof last === 'number' && verdict.stored >= last;
+}
+
 // Every field runAudit can report, in one place, so the lock-refusal paths above and the run
 // itself cannot drift apart on shape.
-function emptyAuditResult(options = {}) {
+function emptyAuditResult() {
   return {
     ok: false,
     reason: null,
-    // 'backfill' (the one-time import) or 'sync' (the repeatable repair pass).
-    mode: options.mode === SYNC_MODE ? SYNC_MODE : 'backfill',
     halt: null,
     scanned: 0,
     live: 0,
     active: 0,
     // The live and active sessions this workspace waits for: [{ sessionId, path }].
     recent: [],
-    liveTracked: 0,
-    alreadyImported: 0,
-    oversize: 0,
     candidates: 0,
     plannedChunks: 0,
-    // Reports built and handed to the flush — in a dry run, what WOULD have been sent. Counted in
-    // both modes so "stored" has something to be compared against: without it a server that
-    // quietly stores fewer than it was sent is undetectable.
+    // Reports built and handed to the flush, so "stored" has something to be compared against:
+    // without it a server that quietly stores fewer than it was sent is undetectable.
     plannedReports: 0,
     sessionsImported: 0,
     // Candidates that produced no report, split by cause — every one of these used to vanish
@@ -480,11 +412,8 @@ function emptyAuditResult(options = {}) {
     // A transcript we could not read, whether the throw escaped runCheckpoint or was caught
     // inside it — the user-visible fact is the same, so it is one number.
     unreadable: 0,
-    // Unreadable sessions this run is willing to hold the pull open for: the ones we had not
-    // already tried. A file that fails on the retry too is deterministic (a permission error is
-    // indistinguishable from a transient one at the call site), and blocking on it forever would
-    // trade the old silent-loss bug for a pull that can never seal.
-    retriableUnreadable: 0,
+    // Compressed (`.jsonl.zst`) rollouts skipped because this Node cannot decompress zstd.
+    compressedUnsupported: 0,
     // Sessions, not reports: reportsRejected counts reports and was never printed at all.
     sessionsRejected: 0,
     reportsStored: 0,
@@ -494,10 +423,6 @@ function emptyAuditResult(options = {}) {
     reportsFailed: 0,
     unattributed: 0,
     permanentRejections: 0,
-    finalized: false,
-    // Set when the server said the pull is sealed AND the workspace has no live tracking — the
-    // audit window is the only reason to run again, so the summary points at an upgrade.
-    upgradeAdvised: false,
     followupsAllowed: true,
     timelines: 0,
     // Client-side twin of `timelines` (which is purely the server's number), so a gap between
@@ -505,11 +430,11 @@ function emptyAuditResult(options = {}) {
     timelinesOffered: 0,
     timelinesDropped: 0,
     sessionErrors: 0,
-    // ── Sync-mode reconciliation (G-3-3) ──────────────────────────────────────────────────────
+    // ── Reconciliation (G-3-3) ────────────────────────────────────────────────────────────────
     // TRI-STATE, and the distinction is the whole point: `true` = the server answered, `false` =
     // we could not ask (so nothing was replayed and nothing is missing), `null` = coverage was
-    // never consulted because this was not a sync run. "Could not ask" must never read as
-    // "nothing to do".
+    // never consulted because the run stopped first or had no candidates. "Could not ask" must
+    // never read as "nothing to do".
     coverageKnown: null,
     // Queued reports delivered before reconciliation, so the coverage answer reflects them.
     pendingDrained: 0,
@@ -528,65 +453,41 @@ function emptyAuditResult(options = {}) {
     // Sessions replayed from above line 0, whose subagent segments were therefore NOT swept.
     // See the child repair policy in lib/session-coverage.mjs.
     childrenDeferred: 0,
-    // Multi-workspace runs only: sessions whose route leaves this workspace out, and those of them still waiting for a rule.
+    // Multi-workspace runs only: sessions whose route leaves this workspace out.
     routedElsewhere: 0,
-    routeDeferred: 0,
     // One-workspace runs only: sessions a matched rule excludes from tracking (`excludedSessionIds`).
     excluded: 0,
-    // Multi-workspace runs only: no session was routed to this workspace, so its pull stays open.
-    nothingRouted: false,
+    // Sessions left out by options.declinedSessionIds.
+    declined: 0,
+    // Sessions whose stored prefix already reaches their last usage line: Beezi holds them in full.
+    covered: 0,
+    // listOnly runs only: the candidates after coverage, and this workspace's whoami tracking mode.
+    listed: null,
+    trackingMode: null,
     lastError: null,
   };
 }
 
-async function runAuditLocked(lockHandle, deps = {}, options = {}) {
-  const getAccessToken = orDefault(deps.getAccessToken, _getAccessToken);
-  const listRollouts = orDefault(deps.listRollouts, _listAllRollouts);
-  const runCheckpoint = orDefault(deps.runCheckpointImpl, _runCheckpoint);
-  const flushBackfillChunks = orDefault(deps.flushBackfillChunksImpl, _flushBackfillChunks);
-  const completeBackfill = orDefault(deps.completeBackfillImpl, _completeBackfill);
-  const loadLedger = orDefault(deps.loadLedgerImpl, _loadLedger);
-  const saveLedger = orDefault(deps.saveLedgerImpl, _saveLedger);
-  const computeSessionTimeline = orDefault(deps.computeSessionTimelineImpl, _computeSessionTimeline);
-  const rolloutStartedAtImpl = orDefault(deps.rolloutStartedAtImpl, _rolloutStartedAt);
-  const indexSubagentRollouts = orDefault(deps.indexSubagentRolloutsImpl, _indexSubagentRollouts);
-  const postSessionError = orDefault(deps.postSessionErrorImpl, _postSessionError);
+// The run's account and every gate that needs no history lock, then the drain before
+// reconciliation (R2). -> { stop: <result> } to return as is, or the prepared run: the session
+// (cloned per workspace), its tracking reads and the queue's report names from before the drain.
+async function prepareAudit(deps, options) {
   const readTracking = orDefault(deps.readTrackingStateImpl, readTrackingState);
-  const markCompleted = orDefault(deps.markBackfillCompletedImpl, markBackfillCompleted);
-  const whoamiImpl = orDefault(deps.whoamiImpl, _whoami);
-  const recordWhoamiImpl = orDefault(deps.recordWhoamiImpl, recordWhoami);
-  const fetchImpl = deps.fetchImpl || fetchCompat;
-  const onProgress = orDefault(deps.onProgress, () => {});
-  const now = orDefault(deps.now, () => Date.now());
-  const fetchCoverage = orDefault(deps.fetchCoverageImpl, _fetchCoverage);
-  const loadCoverage = orDefault(deps.loadCoverageCheckpointsImpl, _loadCoverageCheckpoints);
-  const saveCoverage = orDefault(deps.saveCoverageCheckpointsImpl, _saveCoverageCheckpoints);
-  const flushQueue = orDefault(deps.flushQueueImpl, _flushQueue);
-  const postJson = orDefault(deps.postJsonImpl, _postJson);
-  const readChatgptAuth = orDefault(deps.readChatgptAuthImpl, _readChatgptAuth);
-  const readBillingConfig = orDefault(deps.readBillingConfigImpl, _readBillingConfig);
-
-  const syncMode = options.mode === SYNC_MODE;
-  const result = emptyAuditResult(options);
+  const result = emptyAuditResult();
+  const stop = (fields) => ({ stop: { ...result, ...fields } });
 
   let session = await auditSession(deps, options);
-  if (!session) {
-    result.reason = 'no-token';
-    return result;
-  }
+  if (!session) return stop({ reason: 'no-token' });
   const key = session.key;
 
   // A multi-workspace account never sends headerless: the caller names the workspace. Cloned HERE,
   // before anything reassigns `session`, so every request below (whoami, drain, coverage,
-  // registration, chunks, error follow-ups, seal) carries X-Beezi-Tenant. A single-workspace
+  // registration, chunks, error follow-ups) carries X-Beezi-Tenant. A single-workspace
   // account keeps its session untouched and headerless; its tenantId stays null for the ledger and
   // coverage files too.
   const multi = isMultiTenant(session);
   const tenantId = multi && options.tenantId != null ? options.tenantId : null;
-  if (multi && tenantId == null) {
-    result.reason = 'workspace-required';
-    return result;
-  }
+  if (multi && tenantId == null) return stop({ reason: 'workspace-required' });
   if (multi) session = { ...session, tenantId };
 
   // The binding key for the ledger and the tracking cache. It used to be a process-global primed
@@ -603,12 +504,9 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
   const tracking = readTracking(key, deps);
   const trackingValid = matchesIdentity(key, identity, deps);
 
-  // The sync route admits audit tenants; only liveOnly (login's joined-workspace upload) stops here so it can take the one-time import.
-  if (syncMode && options.liveOnly === true && trackingValid && (multi ? isTenantDark(tracking, tenantId) : !isLiveTrackingAllowed(key, deps))) {
-    result.ok = true;
-    result.reason = 'audit-only';
-    result.upgradeAdvised = true;
-    return result;
+  // The sync route admits audit tenants; only liveOnly (the watcher's unprompted pass) stops here.
+  if (options.liveOnly === true && trackingValid && (multi ? isTenantDark(tracking, tenantId) : !isLiveTrackingAllowed(key, deps))) {
+    return stop({ ok: true, reason: 'audit-only' });
   }
 
   // ── Drain durable pending reports BEFORE reconciliation (R2) ──────────────────────────────
@@ -620,49 +518,132 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
   // A drain that does not finish stops the run: undelivered reports mean coverage cannot be
   // trusted, and this is a deferral, not a failure — the files stay on disk and the next run
   // retries them.
-  if (syncMode) {
-    try {
-      if (fs.readdirSync(path.join(beeziCodexHome(), 'checkpoint-transactions')).some(name => name.endsWith('.json'))) {
-        return { ...result, ok: true, reason: 'pending-transaction' };
+  try {
+    if (fs.readdirSync(path.join(beeziCodexHome(), 'checkpoint-transactions')).some(name => name.endsWith('.json'))) {
+      return stop({ ok: true, reason: 'pending-transaction' });
+    }
+  } catch (error) { if (error.code !== 'ENOENT') return stop({ ok: true, reason: 'pending-unreadable', lastError: error.message }); }
+
+  const prepared = { stop: null, result, session, key, multi, tenantId, identity, tracking, trackingValid, beforeDrain: new Set() };
+  // ── The watcher's pass (drainQueue: false): the upload worker drains, never this process ──
+  // A queue holding a report it could send defers the run and starts the worker; a held
+  // workspace-ask file is on disk by design and does not. No upload lock is taken.
+  if (options.drainQueue === false) {
+    let present;
+    try { present = postableQueueNames(key); } catch (error) { return stop({ ok: true, reason: 'pending-unreadable', lastError: error.message }); }
+    // `queuedBefore` (a Map of key -> Set of names) is what the watcher's pass asks this run to
+    // wait on: the queue as the pass found it, plus the reports it queued since for any session it
+    // captured (lib/rollout-watcher.mjs waitOnCaptured), which this run could otherwise replay under.
+    // Any other report the pass queued is another session's: it neither waits here nor counts as
+    // queued late below.
+    const before = options.queuedBefore instanceof Map ? options.queuedBefore.get(key) : null;
+    const waiting = before instanceof Set ? present.filter((name) => before.has(name)) : present;
+    if (waiting.length > 0) {
+      const trigger = startUploadWorker(deps);
+      // A worker that will retry this queue soon — its last run left work on disk (`pendingWork`),
+      // or a report is newer than that run and untried — makes this 'upload-busy', a busy skip, so
+      // the watcher and a pending-history entry come back in minutes (lib/pending-history-run.mjs
+      // classifyRun) instead of counting a failure. Otherwise the reports are the drain's old
+      // verdict (left after a clean run: route absent, a rejection no retry sends), not drained.
+      // Exactly the line the trigger draws (workerWillRetry): busy while a worker is coming, never
+      // after, or a stuck queue would retry every few minutes forever. A queue that keeps failing
+      // (5xx, 401) keeps `pendingWork`, so it stays busy for as long as the trigger keeps retrying it.
+      // Busy is only the retry delay: when that retry is of a run that FAILED (workerRetryFailing)
+      // and no worker is running now, `uploadFailing` charges the pending-history request an attempt
+      // (lib/pending-history.mjs settleHistory), so it reaches the failure notices, not a silent expiry.
+      const status = readStatusFor(deps);
+      if (workerWillRetry(status, (since) => anyNewerThan(key, waiting, since))) {
+        const busy = { ok: true, reason: 'upload-busy', lastError: 'queued reports wait for the background upload' };
+        if (trigger !== 'running' && workerRetryFailing(status)) busy.uploadFailing = true;
+        return stop(busy);
       }
-    } catch (error) { if (error.code !== 'ENOENT') return { ...result, ok: true, reason: 'pending-unreadable' }; }
-    const drained = await flushQueue(key, session, { fetchImpl });
-    result.pendingDrained = orDefault(drained.flushed, 0);
-    // Without liveOnly a dark queue does not stop the run: coverage lacks those reports, so the sync route re-sends their lines.
-    if (drained.trackingDisabled === true && options.liveOnly === true) {
-      result.ok = true;
-      result.reason = 'audit-only';
-      result.upgradeAdvised = true;
-      return result;
+      return stop({ ok: true, reason: 'pending-not-drained', lastError: 'queued reports the background upload could not deliver' });
     }
-    if (drained.lockSkipped || orDefault(drained.unreadable, 0) > 0
-      || orDefault(drained.failed, 0) > 0 || orDefault(drained.deferred, 0) > 0) {
-      result.ok = true;
-      result.reason = 'pending-not-drained';
-      result.lastError = orDefault(drained.lastError, 'queued reports could not be delivered');
-      return result;
-    }
+    prepared.beforeDrain = new Set(present);
+    return prepared;
   }
 
-  // Fast path: the local cache already knows the pull is sealed. --force skips the LOCAL
-  // caches only — the server verdict below is never bypassed.
-  //
-  // All three seal short-circuits are !syncMode-guarded. The one-time import being finished is
-  // exactly the state a user runs the repair pass in, and R2 forbids the replay from either
-  // honouring or reopening that seal.
-  //
-  // The sealed flag is per account, so it cannot vouch for one of several workspaces.
-  if (!syncMode && !options.force && !multi && trackingValid && (tracking || {}).backfillCompleted === true) {
-    result.ok = true;
-    result.reason = 'already-completed';
-    result.upgradeAdvised = tracking.trackingMode != null && tracking.trackingMode !== TrackingMode.LIVE;
-    return result;
+  // ── The manual drain: under the upload worker's lock, waiting up to 60 s for it ────────────
+  // 'upload' and 'backfill' are both rank-1 run locks, and the primitive refuses a second rank-1
+  // lock whichever is taken first ('lock-order'), so they are taken in SEQUENCE: this drain under
+  // 'upload', then the history lock in runAudit. What the queue held before the drain is recorded
+  // here, so runAudit can tell a report queued after it from one the drain kept.
+  const flushQueue = orDefault(deps.flushQueueImpl, _flushQueue);
+  const fetchImpl = deps.fetchImpl || fetchCompat;
+  // An unreadable queue here is caught again under the history lock, as pending-unreadable.
+  const locked = await _withUploadLock(async () => {
+    try { prepared.beforeDrain = new Set(postableQueueNames(key)); } catch { prepared.beforeDrain = new Set(); }
+    return flushQueue(key, session, { fetchImpl });
+  }, orDefault(deps.uploadLock, {}));
+  // Busy is a running worker sending this very queue, or a migration holding the root: a benign
+  // skip with its own line (lib/history-cli.mjs), retried like any busy run.
+  if (!locked.ok && locked.reason === 'busy') {
+    const what = locked.detail === 'migration' ? 'a data migration holds this machine' : 'the background upload is sending';
+    return stop({ ok: true, reason: 'upload-busy', lastError: what });
   }
+  if (!locked.ok) {
+    return stop({ reason: locked.reason === 'lock-order' ? 'lock-order' : 'lock-failed', lastError: orDefault(locked.detail, locked.reason) });
+  }
+  const drained = locked.value;
+  result.pendingDrained = orDefault(drained.flushed, 0);
+  // Without liveOnly a dark queue does not stop the run: coverage lacks those reports, so the sync route re-sends their lines.
+  if (drained.trackingDisabled === true && options.liveOnly === true) return stop({ ok: true, reason: 'audit-only' });
+  if (drained.lockSkipped || orDefault(drained.unreadable, 0) > 0
+    || orDefault(drained.failed, 0) > 0 || orDefault(drained.deferred, 0) > 0) {
+    return stop({ ok: true, reason: 'pending-not-drained', lastError: orDefault(drained.lastError, 'queued reports could not be delivered') });
+  }
+  return prepared;
+}
 
-  // The server is the authority on "has this pull been used": local caches can be deleted (or
-  // a reinstall never had them), and without this check a re-run would re-parse every
-  // transcript only to be 403'd on its first chunk. Offline/old servers answer null — proceed;
-  // the chunk-level ALREADY_COMPLETED guard still stands behind us.
+// The upload worker's status record; {} (no run seen, so every report counts as new) when unreadable.
+function readStatusFor(deps) {
+  try { return orDefault(deps.readUploadStatus, _readUploadStatus)(); } catch { return {}; }
+}
+
+// Whether any of `names` in this account's queue was written after `since`.
+// An unreadable file counts as new: the worker has not been seen to try it.
+function anyNewerThan(key, names, since) {
+  return names.some((name) => {
+    try { return fs.statSync(path.join(queueDir(key), name)).mtimeMs > since; } catch { return true; }
+  });
+}
+
+// The trigger (I-trigger): sync, cheap, never throws. The worker sends what this run left queued.
+// → the trigger's answer ('running' when a worker holds the upload lock), or null when it threw.
+function startUploadWorker(deps) {
+  try { return orDefault(deps.maybeSpawnUploadWorker, _maybeSpawnUploadWorker)(); } catch { return null; /* the next hook triggers */ }
+}
+
+async function runAuditLocked(lockHandle, deps, options, prepared) {
+  const getAccessToken = orDefault(deps.getAccessToken, _getAccessToken);
+  // Only the audit asks for rollouts it cannot read (compressed, no zstd here): it counts them.
+  const listRollouts = orDefault(deps.listRollouts, () => _listAllRollouts({ includeBlind: true }));
+  const runCheckpoint = orDefault(deps.runCheckpointImpl, _runCheckpoint);
+  const flushBackfillChunks = orDefault(deps.flushBackfillChunksImpl, _flushBackfillChunks);
+  const loadLedger = orDefault(deps.loadLedgerImpl, _loadLedger);
+  const saveLedger = orDefault(deps.saveLedgerImpl, _saveLedger);
+  const computeSessionTimeline = orDefault(deps.computeSessionTimelineImpl, _computeSessionTimeline);
+  const rolloutStartedAtImpl = orDefault(deps.rolloutStartedAtImpl, _rolloutStartedAt);
+  const indexSubagentRollouts = orDefault(deps.indexSubagentRolloutsImpl, _indexSubagentRollouts);
+  const postSessionError = orDefault(deps.postSessionErrorImpl, _postSessionError);
+  const whoamiImpl = orDefault(deps.whoamiImpl, _whoami);
+  const recordWhoamiImpl = orDefault(deps.recordWhoamiImpl, recordWhoami);
+  const fetchImpl = deps.fetchImpl || fetchCompat;
+  const onProgress = orDefault(deps.onProgress, () => {});
+  const now = orDefault(deps.now, () => Date.now());
+  const fetchCoverage = orDefault(deps.fetchCoverageImpl, _fetchCoverage);
+  const lastUsageLine = orDefault(deps.lastUsageLineImpl, _lastUsageLine);
+  const hasUsage = orDefault(deps.hasUsageImpl, _hasUsage);
+  const loadCoverage = orDefault(deps.loadCoverageCheckpointsImpl, _loadCoverageCheckpoints);
+  const saveCoverage = orDefault(deps.saveCoverageCheckpointsImpl, _saveCoverageCheckpoints);
+  const postJson = orDefault(deps.postJsonImpl, _postJson);
+  const readChatgptAuth = orDefault(deps.readChatgptAuthImpl, _readChatgptAuth);
+  const readBillingConfig = orDefault(deps.readBillingConfigImpl, _readBillingConfig);
+
+  const { result, key, multi, tenantId, identity, tracking, trackingValid } = prepared;
+  let session = prepared.session;
+
+  // This workspace's tracking verdict, which the local cache may predate. Offline/old servers answer null and the run proceeds.
   const who = await whoamiImpl(session, { fetchImpl }).catch(() => null);
   if (who && who.valid) {
     // One workspace's answer must not overwrite a multi-workspace account's cache, which the
@@ -670,64 +651,50 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
     if (!multi) {
       try { recordWhoamiImpl(key, who, identity); } catch { /* best-effort */ }
     }
-    if (!syncMode && who.backfillCompleted === true) {
-      if (!multi) {
-        try { markCompleted(key); } catch { /* best-effort */ }
-      }
-      result.ok = true;
-      result.reason = 'already-completed';
-      result.upgradeAdvised = who.trackingMode != null && who.trackingMode !== TrackingMode.LIVE;
-      return result;
-    }
-    // The server's own tracking verdict, which the local cache may predate; refuses liveOnly only, as above.
-    if (syncMode && options.liveOnly === true && who.trackingMode != null && who.trackingMode !== TrackingMode.LIVE) {
+    // Refuses liveOnly only, as above.
+    if (options.liveOnly === true && who.trackingMode != null && who.trackingMode !== TrackingMode.LIVE) {
       result.ok = true;
       result.reason = 'audit-only';
-      result.upgradeAdvised = true;
       return result;
     }
   }
+  // After the drain, so queued live reports keep their own kinds: an owed upload hashes with this run's own whoami
+  // block for its workspace, never the cached one (R5). Without one it sends nothing and the entry stays owed.
+  if (options.history === true) {
+    const fresh = who && who.valid === true ? anonymizationFor(who, tenantId) : null;
+    if (fresh == null) {
+      result.reason = ANONYMIZATION_UNKNOWN;
+      return result;
+    }
+    session = withBlock(session, fresh);
+  }
 
-  // Each workspace of a multi-workspace account keeps its own ledger, so one import never blocks the rest.
+  // Each workspace of a multi-workspace account keeps its own ledger.
   const ledger = loadLedger(key, identity, tenantId);
-  if (!syncMode && !options.force && isComplete(ledger)) {
-    result.ok = true;
-    result.reason = 'already-completed';
-    return result;
-  }
-
-  // Only this workspace's own whoami says which sessions live tracking already sent it. Without
-  // that answer the one-time import would re-send them, so it stops for this workspace instead.
-  if (multi && !syncMode && !(who && who.valid === true)) {
-    result.reason = 'whoami-failed';
-    result.lastError = who ? 'sign-in refused' : 'no answer';
-    return result;
-  }
 
   const live = liveSession(deps);
   const all = listRollouts();
   result.scanned = all.length;
 
-  // Live-tracking tenants: everything since the machine link was tracked live; re-sending it
-  // would double-count once its per-session cursor was pruned. Dark-mode tenants never tracked
-  // live, so every transcript is fair game.
+  // Only a live-tracking workspace has a link time that splits past from live; on a dark one every session is past.
   // The account-wide cache describes the web workspace; a multi-workspace run uses this workspace's own whoami.
   const liveMode = multi
     ? who != null && who.valid === true && who.trackingMode === TrackingMode.LIVE
     : trackingValid && (tracking || {}).trackingMode === TrackingMode.LIVE;
-  const linkCutoffMs = liveMode ? linkedAtMs(key, deps) : null;
+  const scope = orDefault(options.scope, HistoryScope.ALL);
+  const scopeCutoffMs = liveMode ? workspaceLinkMs(session, tenantId, deps) : null;
+  const onlySessionIds = idSet(options.onlySessionIds);
+  const declinedSessionIds = idSet(options.declinedSessionIds);
   const activeCutoffMs = now() - ACTIVE_SESSION_WINDOW_MS;
   const ageCutoffMs = now() - MAX_SESSION_AGE_MS;
   const sessionRoutes = orDefault(options.sessionRoutes, null);
   const excludedSessionIds = orDefault(options.excludedSessionIds, null);
   // A rule that sends to this workspace can route single segments of any session here, so the
-  // import and sync inspect rule-reachable sessions too. Reconciliation below visibly defers
+  // run inspects rule-reachable sessions too. Reconciliation below visibly defers
   // sparse history whenever the server prefix cannot establish a safe replay boundary.
   const ruleReachesHere = multi && rulesOf(session).some((rule) => rule.tenantIds.indexOf(tenantId) !== -1);
   // Sessions kept only for that reason: one that yields nothing here was routed elsewhere, not empty.
   const viaRuleOnly = new Set();
-  // Sessions this run routes here: by their own route, or by a rule that yields reports here.
-  let routedHere = 0;
   // The live skip runs before the route filter, so it notes the session only when its route reaches this workspace.
   const routesHere = (entry) => {
     if (sessionRoutes == null) return true;
@@ -735,6 +702,7 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
     return route != null && route.tenantIds.indexOf(tenantId) !== -1;
   };
 
+  const readsZstd = zstdSupported(deps);
   const candidates = [];
   for (const entry of all) {
     if (live && (entry.sessionId === live.sessionId || entry.transcriptPath === live.transcriptPath)) {
@@ -742,58 +710,44 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
       if (routesHere(entry)) noteRecent(result, entry);
       continue;
     }
-    // Filtered before the ledger, so a later rule can still send it here.
+    // Unreadable compressed rollout in a routed run: it has no route and planWorkspaceRuns already
+    // counted it once for the account, so it is neither routed elsewhere nor counted again here.
+    if (sessionRoutes != null && entry.compressed === true) continue;
     if (sessionRoutes != null) {
       const route = sessionRoutes.get(entry.sessionId);
       if (route == null || route.tenantIds.indexOf(tenantId) === -1) {
-        // Holds the seal only for a waiting session this run would take if a rule sent it here:
-        // not one live tracking owns, and not one past the 30-day window.
-        if (route != null && route.waiting === true
-          && !(!syncMode && linkCutoffMs != null && entry.mtimeMs >= linkCutoffMs)
-          && entry.mtimeMs >= ageCutoffMs) {
-          result.routeDeferred += 1;
-        }
         if (!ruleReachesHere) {
           result.routedElsewhere += 1;
           continue;
         }
         viaRuleOnly.add(entry.sessionId);
-      } else routedHere += 1;
+      }
     }
-    // Kept in BOTH modes: a rollout still being written is an open session in another window, and
-    // R2 requires reconciliation to coordinate with live writers rather than race them.
+    // A rollout still being written is an open session in another window, and R2 requires
+    // reconciliation to coordinate with live writers rather than race them.
     // One kept only because a rule might route a segment here is not a session this workspace waits for.
     if (entry.mtimeMs > activeCutoffMs) {
       result.active += 1;
       if (!viaRuleOnly.has(entry.sessionId)) noteRecent(result, entry);
       continue;
     }
-    // The three exclusions below are all "we believe this was already delivered" heuristics, and
-    // every one of them is exactly backwards under sync: a session the live hooks started and the
-    // server never received is the PRIME repair candidate. In sync they do not exclude anything —
-    // the cursor and the ledger become inputs to the coverage decision below instead.
-    if (!syncMode && linkCutoffMs != null && entry.mtimeMs >= linkCutoffMs) { result.liveTracked += 1; continue; }
-    // Keyring machines have no credentials-file mtime to fall back on, so a pre-stamp link
-    // leaves linkCutoffMs null there — the persisted cursor is the remaining evidence that live
-    // tracking already owns this session (it survives 14 days before pruneStale takes it).
-    if (!syncMode && liveMode && linkCutoffMs == null && liveCursorOf(entry.sessionId, deps) > 0) {
-      result.liveTracked += 1;
-      continue;
-    }
-    if (!syncMode && !options.force && isImported(ledger, entry.sessionId)) { result.alreadyImported += 1; continue; }
     // The 30-day window (MAX_SESSION_AGE_MS). Counted, not silently dropped: `candidates === 0`
     // otherwise prints "nothing new to upload" on a machine that plainly has older history.
     if (entry.mtimeMs < ageCutoffMs) { result.tooOld += 1; continue; }
-    if (options.sinceMs != null && entry.mtimeMs < options.sinceMs) continue;
-    if (entry.size > MAX_TRANSCRIPT_BYTES) { result.oversize += 1; continue; }
+    if (scope === HistoryScope.PAST && scopeCutoffMs != null && entry.mtimeMs >= scopeCutoffMs) continue;
+    if (scope === HistoryScope.LIVE && (scopeCutoffMs == null || entry.mtimeMs < scopeCutoffMs)) continue;
+    if (onlySessionIds != null && !onlySessionIds.has(entry.sessionId)) continue;
+    if (declinedSessionIds != null && declinedSessionIds.has(entry.sessionId)) { result.declined += 1; continue; }
     // One-workspace accounts only: a matched Don't-track rule. Moved last (M-3, after active/tooOld)
     // so the skipped count does not also include sessions that were never going to be uploaded
-    // anyway. Excluded sessions still never hold the seal.
+    // anyway.
     if (excludedSessionIds != null && excludedSessionIds.has(entry.sessionId)) { result.excluded += 1; continue; }
+    // Last of the filters, so a session that was never going to upload is not counted as skipped.
+    if (!readsZstd && isCompressedRolloutName(entry.transcriptPath)) { result.compressedUnsupported += 1; continue; }
     candidates.push(entry);
   }
 
-  // ── Reconciliation (sync only) ────────────────────────────────────────────────────────────
+  // ── Reconciliation ────────────────────────────────────────────────────────────────────────────
   // Ask the server how far each candidate already reaches, then decide per session whether a
   // non-overlapping start line can be PROVEN. Sessions where it cannot are dropped from the run
   // with a visible, retryable status — never replayed from zero on a guess.
@@ -804,9 +758,6 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
   // see whether they owe this workspace anything.
   const splitChecks = new Map();
   const gapDeferred = new Set();
-  // Loaded in BOTH modes. The one-time import delivering a session is exactly as much proof of
-  // what the server holds as a repair pass delivering one, and recording it during the import is
-  // what gives the FIRST repair pass something to detect a gap against.
   const coverageBinding = currentBinding(identity);
   // Per workspace on a multi-workspace account: each one answers /sessions/coverage for itself.
   const coverageRecord = loadCoverage(key, coverageBinding, {}, tenantId);
@@ -815,11 +766,9 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
   // multi-workspace account does: a rule can exclude a MIDDLE segment of a session, leaving a hole
   // the server's contiguous prefix stops at while tracked lines sit past it (I-3). It gets the same
   // split bookkeeping here — populated with no attempt evidence, since recordCoverageAttempts only
-  // ever runs for a preset (tenantId != null) workspace. The signal is present on every
-  // one-workspace-with-rules history run that reaches this reconciliation block: sync and the
-  // watcher's repair pass (backfill never reaches it — it is not syncMode).
+  // ever runs for a preset (tenantId != null) workspace.
   const splitBookkeeping = multi || excludedSessionIds != null;
-  if (syncMode && candidates.length > 0) {
+  if (candidates.length > 0) {
     const coverage = await fetchCoverage(
       candidates.map((entry) => entry.sessionId),
       session,
@@ -841,8 +790,12 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
         checkpointLine: checkpointLineFor(coverageRecord, entry.sessionId),
         localCursor: liveCursorOf(entry.sessionId, deps),
         ledgerDelivered: ledgerDelivered(ledger, entry.sessionId),
-        held: syncMode ? heldLineOf(coverage, entry.sessionId) : null,
+        held: heldLineOf(coverage, entry.sessionId),
       });
+      if (heldInFull(entry, verdict, lastUsageLine)) {
+        result.covered += 1;
+        continue;
+      }
       if (splitBookkeeping && verdict.reason !== DeferReason.UNAVAILABLE) {
         // Parsed from the prefix either way: only that parse shows whether any of it routes here.
         startCursors.set(entry.sessionId, verdict.stored);
@@ -865,6 +818,20 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
   }
   result.candidates = candidates.length;
 
+  if (options.listOnly === true) {
+    result.ok = true;
+    result.trackingMode = who && who.valid === true ? orDefault(who.trackingMode, null) : null;
+    // A gap-deferred session is parsed only to classify its deferral and is never sent, so it is not listed.
+    // A session with no usage record can never report, so it is counted empty instead of offered.
+    result.listed = [];
+    for (const entry of candidates) {
+      if (gapDeferred.has(entry.sessionId)) continue;
+      if (hasUsage(entry.transcriptPath) === false) result.empty += 1;
+      else result.listed.push(listedEntry(entry, rolloutStartedAtImpl));
+    }
+    return result;
+  }
+
   // Historical reports can only resolve their account foreign key after this account has been
   // registered for the linked tenant. One snapshot serves both the registration and every report,
   // so an auth refresh cannot split attribution during a long import. The body is the same
@@ -879,11 +846,16 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
   const accountUuid = orDefault(registration.accountUuid, null);
   const subscriptionIdentity = accountUuid ? { account_uuid: accountUuid } : {};
 
-  if (accountUuid && !options.dryRun) {
+  if (accountUuid) {
+    const registrationBody = checkInBody(registration, session);
+    if (registrationBody === null) {
+      result.reason = BackfillHalt.ANONYMIZATION_KEY_MISSING;
+      return result;
+    }
     const register = (as) => postJson(
       `${apiBase()}${accountSyncPath()}`,
       as,
-      registration,
+      registrationBody,
       { fetchImpl, timeoutMs: AUDIT_TIMEOUT_MS },
     );
 
@@ -912,36 +884,8 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
     }
   }
 
-  const finalize = async () => {
-    result.nothingRouted = multi && sessionRoutes != null && routedHere === 0;
-    if (!shouldFinalize(result, options)) return;
-    // Ownership is re-checked immediately before the ONE irreversible act in this file. A run that
-    // lost its lock has been overlapped by another run whose progress this one cannot see, and
-    // sealing on top of that would close the one-time pull over sessions nobody uploaded.
-    const owned = lockHandle.verify();
-    if (!owned.ok) {
-      result.lastError = `history run lock ${owned.reason} — the pull was not sealed`;
-      return;
-    }
-    const sealed = await completeBackfill(session, { fetchImpl }, { timeoutMs: AUDIT_TIMEOUT_MS });
-    if (sealed.completed || sealed.code === 'BACKFILL_ALREADY_COMPLETED') {
-      result.finalized = true;
-      markComplete(ledger);
-      try { saveLedger(key, ledger, tenantId); } catch { /* best-effort */ }
-      // The account-wide flag cannot speak for one of several workspaces; their ledgers do.
-      if (!multi) {
-        try { markCompleted(key); } catch { /* best-effort */ }
-      }
-    } else {
-      result.lastError = orDefault(sealed.reason, result.lastError);
-    }
-  };
-
   if (candidates.length === 0) {
     result.ok = true;
-    // A previous run delivered everything but its finalize POST was lost: retry the seal here,
-    // or the pull stays IN_PROGRESS forever while every rerun early-returns.
-    await finalize();
     return result;
   }
 
@@ -989,12 +933,6 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
 
   const dispatchBatch = async (batch) => {
     result.plannedReports += batch.reduce((sum, g) => sum + g.reports.length, 0);
-    if (options.dryRun) {
-      const chunks = planChunks(batch);
-      result.plannedChunks += chunks.length;
-      for (const group of batch) followups.delete(group.sessionId);
-      return;
-    }
 
     // Renewed once per batch, before the network work rather than after it: the lease has to
     // outlive the request that is about to start. A renew that reports 'lost' means another run
@@ -1016,12 +954,7 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
       key,
       session,
       { fetchImpl, renewSession, compression },
-      // The historical replay goes to the tracking-policy-aware sync route, never to the one-time
-      // backfill route: /sessions/backfill is what the seal governs, and R2 forbids the repair
-      // pass from consuming or reopening it.
-      syncMode
-        ? { timeoutMs: AUDIT_TIMEOUT_MS, endpoint: syncEndpoint() }
-        : { timeoutMs: AUDIT_TIMEOUT_MS },
+      { timeoutMs: AUDIT_TIMEOUT_MS, endpoint: syncEndpoint() },
     );
     result.plannedChunks += flushed.chunks;
     result.timelinesDropped += orDefault(flushed.timelinesDropped, 0);
@@ -1104,15 +1037,6 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
     if (flushed.halt) {
       if (result.halt === null) result.halt = flushed.halt;
       halted = true;
-      // The seal is the one-time import's, so only the import may record it. A sync run that
-      // somehow provoked this halt must leave the local caches exactly as it found them.
-      if (!syncMode && flushed.halt === BackfillHalt.ALREADY_COMPLETED) {
-        markComplete(ledger);
-        try { saveLedger(key, ledger, tenantId); } catch { /* best-effort */ }
-        if (!multi) {
-          try { markCompleted(key); } catch { /* best-effort */ }
-        }
-      }
       return;
     }
 
@@ -1171,15 +1095,6 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
     pendingItems += items;
   };
 
-  // First failure earns a retry and holds the pull open; a second one does not, so a permanently
-  // unreadable file costs one extra login rather than sealing the pull never.
-  let unreadableDirty = false;
-  const noteUnreadable = (sessionId) => {
-    if (!wasUnreadable(ledger, sessionId)) result.retriableUnreadable += 1;
-    markUnreadable(ledger, sessionId);
-    unreadableDirty = true;
-  };
-
   // Every session's checkpoint sweeps for its subagents, and the per-session sweep walks the whole
   // rollout tree each time — opening up to 500 heads per session, an N+1 that tripled a sync's run
   // time. One index per run, built on first use, answers them all. Unbounded by age on purpose: the
@@ -1205,12 +1120,12 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
       let sessionErrors = [];
       let skipped = null;
       let agents = {};
-      // Backfill has no coverage answer and never had one: persistState:false already starts it at
-      // line 0, which is the whole-history read the one-time import is for.
-      const startCursor = syncMode ? orDefault(startCursors.get(entry.sessionId), 0) : 0;
+      const startCursor = orDefault(startCursors.get(entry.sessionId), 0);
       // Parent lines the current rules send to another workspace (or none), for the split check.
       const splitAt = splitChecks.get(entry.sessionId);
       const elsewhere = [];
+      // One read of the rollout, shared by the checkpoint and the timeline below.
+      const transcriptMemo = createTranscriptMemo({ readLines: deps.readLinesImpl });
       try {
         // transcript_path is passed through so runCheckpoint's resolver takes it as-is instead of
         // walking the whole rollout tree per session; cwd rode in on the discovery head-read.
@@ -1230,7 +1145,7 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
           // sink only what routes here — or, under `unrouted` (a --tenant override), every segment.
           {
             linkedSessions: async () => [session], fetchImpl, gitImpl: deps.gitImpl, recoveryPermit: lockHandle.token,
-            findSubagentRollouts: findSubagents, runCache,
+            findSubagentRollouts: findSubagents, runCache, transcriptMemo,
           },
           {
             sink: (payload) => reports.push({ ...payload, ...subscriptionIdentity }),
@@ -1246,17 +1161,16 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
             // The server is the authority on what actually landed: a local cursor can sit at EOF
             // while the upload was lost, and it can sit at 0 for a session the server holds in full.
             // A non-zero value here means "start immediately after the confirmed contiguous prefix",
-            // which is what makes the replay append-only. 0 in backfill mode is today's behaviour.
+            // which is what makes the replay append-only.
             startCursor,
-            // Children are billed whole from their fork boundary in both modes. Recovery would make
+            // Children are billed whole from their fork boundary. Recovery would make
             // the engine defer every child with no durable cursor — under persistState:false, all of
             // them — and past sessions' sidecars are pruned at 14 days, so the rollout-tree sweep is
             // the only way their subagents are found at all.
             recovery: false,
             sweepSubagents: true,
-            // The sync fill: leave children live capture still owns (lib/checkpoint.mjs). The import
-            // keeps its own rule — it never touches a live-tracked session in the first place.
-            childFill: syncMode ? { activeSinceMs: activeCutoffMs } : null,
+            // The sync fill: leave children live capture still owns (lib/checkpoint.mjs).
+            childFill: { activeSinceMs: activeCutoffMs },
             skipLiveTrackingGate: true,
           },
         );
@@ -1269,7 +1183,7 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
           }
         }
         agents = orDefault((checkpoint || {}).agents, {});
-        if (syncMode) result.childrenDeferred += orDefault((checkpoint || {}).childrenSkipped, 0);
+        result.childrenDeferred += orDefault((checkpoint || {}).childrenSkipped, 0);
       } catch {
         processed += 1;
         // A session parsed only to classify its deferral stays deferred when the parse fails.
@@ -1280,11 +1194,10 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
         }
         // One unreadable transcript must not end the run — but it is no longer silent.
         result.unreadable += 1;
-        noteUnreadable(entry.sessionId);
         continue;
       }
       processed += 1;
-      if (syncMode) fillSubagents(reports, entry, startCursor, ledger, result, rolloutStartedAtImpl);
+      fillSubagents(reports, entry, startCursor, ledger, result, rolloutStartedAtImpl);
       if (reports.length === 0) {
         if (gapDeferred.has(entry.sessionId)
           && ((skipped && skipped.deltaFailed) || orDefault((skipped || {}).emitFailed, 0) > 0)) {
@@ -1298,14 +1211,12 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
         // A deferred multi-workspace session with nothing here owes this workspace nothing more.
         if (skipped && skipped.deltaFailed) {
           result.unreadable += 1;
-          noteUnreadable(entry.sessionId);
         } else if (orDefault((skipped || {}).emitFailed, 0) > 0) result.emitFailed += 1;
         else if (viaRuleOnly.has(entry.sessionId)) result.routedElsewhere += 1;
         else if (orDefault((skipped || {}).noRemote, 0) > 0) result.noRemote += 1;
         else result.empty += 1;
         continue;
       }
-      if (viaRuleOnly.has(entry.sessionId)) routedHere += 1;
 
       // Ruling 16: a segment another workspace (or none) took before this workspace's last attempted
       // line splits its history, and resuming from the prefix would re-send what it may already
@@ -1363,6 +1274,7 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
         try {
           const computed = computeSessionTimeline(entry.transcriptPath, entry.sessionId, {
             readAgents: () => agents,
+            readLines: transcriptMemo.readLines,
           });
           if (
             computed &&
@@ -1388,24 +1300,11 @@ async function runAuditLocked(lockHandle, deps = {}, options = {}) {
   await dispatch({ alone: true });
   await drain();
 
-  // A run can hit unreadable transcripts and dispatch nothing at all, so this cannot ride on the
-  // per-dispatch save — without it the retry marker is lost and the next run blocks again.
-  if (unreadableDirty) {
-    try { saveLedger(key, ledger, tenantId); } catch { /* best-effort */ }
-  }
   if (coverageDirty) {
     saveCoverage(key, coverageRecord, tenantId);
     coverageDirty = false;
   }
 
-  // A run whose lock was taken away mid-flight reports what it managed to deliver and stops. It
-  // must not seal: another run owns the machine's history now and this one cannot see its work.
-  if (result.halt === BackfillHalt.LOCK_LOST) {
-    result.ok = true;
-    return result;
-  }
-
   result.ok = true;
-  await finalize();
   return result;
 }

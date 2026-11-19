@@ -253,9 +253,20 @@ export const environment = Object.freeze({
   assertAccountKey,
 });
 
-// Name helpers that return a file-name fragment, not a path — grouped for the sweep reason above.
+// The installed plugin's name, as make-variant.sh names each variant.
+function pluginName() {
+  return BEEZI_ENV ? `beezi-${BEEZI_ENV}` : 'beezi';
+}
+
+function syncCommand() {
+  return `$${pluginName()}:sync`;
+}
+
+// Name helpers that return a name or file-name fragment, not a path — grouped for the sweep reason above.
 export const naming = Object.freeze({
   tenantTag,
+  pluginName,
+  syncCommand,
 });
 
 // This plugin's own data root — deliberately NOT `~/.beezi`, and deliberately not overridable via
@@ -351,6 +362,7 @@ export function codexHome() {
 
 // Codex writes one rollout transcript per session under a date-partitioned tree:
 // ~/.codex/sessions/YYYY/MM/DD/rollout-<ISO>-<sessionId>.jsonl
+// (`.jsonl.zst` once Codex has compressed it, after 7 days)
 export function codexSessionsDir() {
   return path.join(codexHome(), 'sessions');
 }
@@ -392,6 +404,25 @@ export function hookTrustFile() {
   return path.join(beeziCodexHome(), 'hook-trust.json');
 }
 
+// The upload worker's status record; its fields are listed where it is written (lib/upload-worker.mjs,
+// "The status file"). Machine-level — one worker
+// drains every account — and root-level for the pruneStale() reason above: an expiring backoff
+// would let an offline machine respawn a worker on every hook.
+export function uploadWorkerStatusFile() {
+  return path.join(beeziCodexHome(), 'upload-worker.json');
+}
+
+// One file per session whose network work is owed to the upload worker (lib/upload-due.mjs).
+// NOT under state/: the checkpoint and the poisoned-state quarantine scan state/<id>.json, so a
+// marker there would be read as session state.
+export function uploadDueDir() {
+  return path.join(beeziCodexHome(), 'upload-due');
+}
+
+export function uploadDueFile(sessionId) {
+  return path.join(uploadDueDir(), `${assertSessionId(sessionId)}.json`);
+}
+
 // ── the per-account layout ────────────────────────────────────────────────────────────────────
 //
 // Every identity-bound file lives under `accounts/<key>/`; only the index and its migration
@@ -417,7 +448,7 @@ export function credentialsFile(key) {
   return path.join(accountDir(key), 'credentials.json');
 }
 
-// Cached tenant tracking policy (trackingMode / backfillCompleted / linkedAt), per account. It
+// Cached tenant tracking policy (trackingMode / linkedAt), per account. It
 // sits in the account directory rather than under state/ or queue/ for the same prune-survival
 // reason it used to sit at the root: pruneStale() sweeps those two at 14 days, and an expiring
 // gate would silently re-enable a dark-mode tenant.
@@ -425,7 +456,7 @@ export function trackingStateFile(key) {
   return path.join(accountDir(key), 'tracking.json');
 }
 
-// Durable record of which past sessions the one-time history import has delivered TO THIS ACCOUNT.
+// Durable record of which past sessions the history run has delivered TO THIS ACCOUNT.
 // Outside state/ and queue/ for the prune reason above: an expired ledger would make every old
 // session look importable again. A multi-workspace account keeps one ledger per tenant.
 export function auditLedgerFile(key, tenantId = null) {
@@ -444,6 +475,14 @@ export function coverageFile(key, tenantId = null) {
 // failing call. Never holds a token.
 export function authStateFile(key) {
   return path.join(accountDir(key), 'auth-state.json');
+}
+
+// The answers SessionStart prints from, per account: the last whoami verdict and identity and the
+// last /repos/status answers. Written only by the upload worker's session-start step
+// (lib/session-start-upload.mjs), read by the hook, so the hook needs no credential and no request.
+// Never holds a token.
+export function sessionStartCacheFile(key) {
+  return path.join(accountDir(key), 'session-start.json');
 }
 
 export function usagePendingFile(key) {

@@ -1,6 +1,6 @@
 {
   "name": "beezi",
-  "version": "0.23.1",
+  "version": "0.28.4",
   "private": true,
   "type": "module",
   "description": "Beezi analytics + ticket-drafting plugin for Codex.",
@@ -9,6 +9,6 @@
     "node": ">=13.2"
   },
   "scripts": {
-    "test": "node --test --import ./tools/hermetic-env.mjs"
+    "test": "node --test --test-concurrency=1 --import ./tools/hermetic-env.mjs"
   }
 }

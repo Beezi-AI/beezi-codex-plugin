@@ -191,10 +191,9 @@ test("a sibling variant's entry survives — the regression that matters", (t) =
 });
 
 test('beezi-local joins dev and staging rather than displacing either', (t) => {
-  // The dev pipeline step publishes beezi-dev and then beezi-local in ONE job, back to back
-  // against the same branch. The second run re-fetches the tip the first just pushed, so the
-  // listing it upserts into already holds beezi-dev - and a staging publish from another branch
-  // may have left its own entry there too. Three entries is therefore the real steady state, not
+  // beezi-dev, beezi-staging and beezi-local each publish from their own branch against the same
+  // target branch. Each run re-fetches the tip, so the listing beezi-local upserts into already
+  // holds whatever beezi-dev and beezi-staging last pushed. Three entries is therefore the real steady state, not
   // the pair the fixtures above assume.
   const dev = {
     name: 'beezi-dev',
@@ -250,7 +249,7 @@ test('the shell passes the upsert exactly the arguments it reads', () => {
   // The two halves of this module live in different languages in one file; nothing else checks
   // that the shell's call site and the script's destructuring still line up.
   const text = fs.readFileSync(SYNC_SCRIPT, 'utf-8');
-  assert.match(text, /"\$existing_marketplace" "\$source_marketplace" \\\n\s+"\$staging\/plugins\/\$variant_name\/\.codex-plugin\/plugin\.json" \\\n\s+"\$INTERNAL_MARKETPLACE_NAME" "\$INTERNAL_MARKETPLACE_DISPLAY_NAME" "\$SOURCE_PLUGIN_NAME"/);
+  assert.match(text, /"\$existing_marketplace" "\$source_marketplace" \\\n\s+"\$staging\/plugins\/\$variant_name\/\$variant_manifest" \\\n\s+"\$INTERNAL_MARKETPLACE_NAME" "\$INTERNAL_MARKETPLACE_DISPLAY_NAME" "\$variant_source_plugin"/);
   assert.match(upsertScript(), /existingFile, sourceFile, variantPluginJson, marketplaceName, marketplaceDisplayName, sourcePluginName,/);
   // Codex marketplaces live under .agents/plugins/; Claude's under .claude-plugin/. Getting this
   // wrong publishes a manifest no Codex install would ever find.

@@ -47,13 +47,13 @@ export const OAUTH_SCOPES = "email profile";
 // machine and its analytics are attributed to the Codex client.
 export const ENDPOINTS = Object.freeze({
   sessionsReport: "/sessions/report",
+  // Up to 50 reports in one POST ({ reports: [...] } in, { results: [...] } out, in input order);
+  // lib/batch-upload.mjs. Same X-Beezi-Agent attribution as the single route.
+  sessionsReportBatch: "/sessions/report-batch",
   sessionErrors: "/sessions/errors",
   sessionsTimeline: "/sessions/timeline",
-  sessionsBackfill: "/sessions/backfill",
-  sessionsBackfillComplete: "/sessions/backfill/complete",
-  // Repeatable history repair (lib/session-coverage.mjs, G-3-3/G-9-3), as distinct from the
-  // one-time backfill above: /sessions/sync is tracking-policy-aware and never seals, and
-  // /sessions/coverage answers what the server actually holds. Both are agent-scoped by the
+  // History sync (lib/session-coverage.mjs, G-3-3/G-9-3): /sessions/sync is tracking-policy-aware,
+  // and /sessions/coverage answers what the server actually holds. Both are agent-scoped by the
   // X-Beezi-Agent header rather than by the path.
   sessionsSync: "/sessions/sync",
   sessionsCoverage: "/sessions/coverage",

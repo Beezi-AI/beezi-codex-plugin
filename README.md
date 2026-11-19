@@ -8,6 +8,12 @@ Codex counterpart to `beezi-claude-plugins`
 - **[beezi](./plugins/beezi)** — draft and create tickets on your board (Jira / Azure DevOps) or in
   Beezi, and report per-branch Codex session token analytics to every Beezi account linked on the
   machine.
+- **[beezi-analytics](./plugins/beezi-analytics)** — a read-only summary of your Beezi usage
+  analytics. It is a remote MCP server plus two skills, with no hooks and no local code, and it
+  records nothing. Install it with `codex plugin add beezi-analytics@beezi`.
+  On Codex 0.167 a marketplace install of it does not connect yet: that version ignores an MCP
+  server whose entry carries the sign-in settings OpenAI's plugin directory asks for, and its
+  `mcp.json` declares them.
 
 ## Install
 
@@ -38,7 +44,7 @@ caveats.
 ## Layout
 
 ```
-.agents/plugins/marketplace.json   # marketplace entry → ./plugins/beezi
+.agents/plugins/marketplace.json   # marketplace: ./plugins/beezi, ./plugins/beezi-analytics
 plugins/beezi/
   .codex-plugin/plugin.json        # manifest; its `mcpServers` key points at .mcp.json
   .mcp.json                        # MCP stdio server, declared by plugin.json

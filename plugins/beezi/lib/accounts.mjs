@@ -17,8 +17,14 @@ import {
   subjectAuthorityPath, LEGACY_SUBJECT,
 } from './credentials.mjs';
 import {
-  ruleRequestIds, removalRequestIds, newFoldersSendIds, gainedIds, requestHistory, noteAttempt, settleHistory, takeResults, SettleState,
+  ruleRequestIds, newFoldersSendIds, gainedIds, requestHistory, noteAttempt, settleHistory, takeResults, hasSessionIds, SettleState,
+  pendingHistoryOf,
 } from './pending-history.mjs';
+import { OfferState, offerToken, offerMapOf, offerRecordOf, offerIdsOf, changedAtOf } from './history-offer.mjs';
+import { anonymizationFor, kindsOf } from './anonymization.mjs';
+import { KINDS } from './anonymize.mjs';
+import { NEW_FOLDERS_SOURCE } from './workspace.mjs';
+import { SAFE_TENANT_ID } from './whoami.mjs';
 
 // The one definition of "which Beezi accounts are linked on this machine". accounts.json is its
 // only home; lib/paths.mjs names the file and every per-account directory under it.
@@ -30,7 +36,7 @@ import {
 
 const INDEX_VERSION = 1;
 const FIELDS = [
-  'email', 'name', 'tenantId', 'tenantName', 'tenants', 'newFolders', 'workspaceRules',
+  'email', 'name', 'tenantId', 'tenantName', 'tenants', 'anonymization', 'newFolders', 'workspaceRules',
   'clientId', 'linkedAt', 'status',
 ];
 
@@ -54,8 +60,11 @@ function emptyIndex() {
 // field names no address, and letting `123` match a query of '123' would be worse than not
 // matching at all.
 function normalizeRow(a) {
-  if (typeof a.email === 'string' || a.email === null) return a;
-  return { ...a, email: null };
+  const emailOk = typeof a.email === 'string' || a.email === null;
+  // A top-level id stored before whoami filtered it, and not safe, reads as absent.
+  const idOk = a.tenantId == null || (typeof a.tenantId === 'string' && SAFE_TENANT_ID.test(a.tenantId));
+  if (emailOk && idOk) return a;
+  return { ...a, email: emailOk ? a.email : null, tenantId: idOk ? a.tenantId : null };
 }
 
 // Returns null for anything unreadable, so callers can tell "no index" from "broken index".
@@ -306,9 +315,7 @@ export async function addAccount(row, deps = {}) {
       name: row.name == null ? null : row.name,
       tenantId: row.tenantId == null ? null : row.tenantId,
       tenantName: row.tenantName == null ? null : row.tenantName,
-      tenants: Array.isArray(row.tenants) ? row.tenants : null,
-      newFolders: row.newFolders != null && typeof row.newFolders === 'object' ? row.newFolders : null,
-      workspaceRules: Array.isArray(row.workspaceRules) ? row.workspaceRules : [],
+      ...rowSessionFields(row),
       clientId: row.clientId == null ? null : row.clientId,
       linkedAt: row.linkedAt == null ? new Date().toISOString() : row.linkedAt,
       status: row.status == null ? AccountStatus.LINKED : row.status,
@@ -350,7 +357,7 @@ export async function setNewFolders(key, { mode, tenantIds = [] } = {}, deps = {
     if (!found) throw new UserError('No such linked account.');
     const before = newFoldersSendIds(found);
     found.newFolders = { mode, tenantIds: mode === 'send' ? ids : [] };
-    requestHistory(found, gainedIds(before, newFoldersSendIds(found)), new Date().toISOString());
+    reopenOffers(found, gainedIds(before, newFoldersSendIds(found)), { kind: NEW_FOLDERS_SOURCE });
     writeIndex(index);
     return found.newFolders;
   });
@@ -380,6 +387,42 @@ export async function markTenantsReviewed(key, ids, deps = {}) {
   return addTenantIds(key, 'reviewedTenantIds', ids, deps);
 }
 
+// The setup's tracking question was answered for this account on this machine (workspace.mjs setup everything / chosen), and so was its listing record.
+export async function markTrackingChosen(key, nowIso, deps = {}) {
+  return mutate(deps, () => {
+    const index = readIndexForMutation();
+    const found = index.accounts.find((a) => a.key === key);
+    if (!found) throw new UserError('No such linked account.');
+    found.trackingChosenAt = nowIso;
+    if (found.setupListing != null && typeof found.setupListing === 'object') found.setupListing = { ...found.setupListing, answeredAt: nowIso };
+    writeIndex(index);
+  });
+}
+
+// The setup listing's consent record, replacing any earlier one: { listedAt, sessionIds, kinds: { <tenantId>: [kind…] } }.
+export async function saveSetupListing(key, record, deps = {}) {
+  return mutate(deps, () => {
+    const index = readIndexForMutation();
+    const found = index.accounts.find((a) => a.key === key);
+    if (!found) throw new UserError('No such linked account.');
+    found.setupListing = record;
+    writeIndex(index);
+  });
+}
+
+// Removes and returns the account's answered setup listing record; null, removing nothing, when there is none or it is unanswered.
+export async function takeAnsweredListing(key, deps = {}) {
+  return mutate(deps, () => {
+    const index = readIndexForMutation();
+    const found = index.accounts.find((a) => a.key === key);
+    const record = found ? found.setupListing : null;
+    if (record == null || typeof record !== 'object' || typeof record.answeredAt !== 'string') return null;
+    delete found.setupListing;
+    writeIndex(index);
+    return record;
+  });
+}
+
 // The history worker stamps the start of its pass on the entries it is about to run.
 export async function notePendingAttempt(key, tenantIds, nowIso, deps = {}) {
   return mutate(deps, () => {
@@ -398,6 +441,11 @@ export async function settlePendingHistory(key, tenantId, run, timing, deps = {}
     const found = index.accounts.find((a) => a.key === key);
     if (!found) return SettleState.MISSING;
     const state = settleHistory(found, tenantId, run, timing);
+    // A finished upload settles the offer, unless a rule re-opened it, a question was printed after the yes, or a scan is waiting to be shown.
+    const record = offerRecordOf(found, tenantId);
+    if (state === SettleState.CLEARED && (record == null || UNSETTLED_STATES.indexOf(record.state) === -1)) {
+      applyOffer(found, tenantId, { state: OfferState.SETTLED, changedAt: changedAtOf(found, tenantId) });
+    }
     writeIndex(index);
     return state;
   });
@@ -412,6 +460,117 @@ export async function takeHistoryResults(key, limit = null, deps = {}) {
     const taken = takeResults(found, limit);
     writeIndex(index);
     return taken;
+  });
+}
+
+// A finished upload leaves an offer in these states as it is.
+const UNSETTLED_STATES = [OfferState.RESCAN, OfferState.DECLINED, OfferState.READY];
+const OFFER_FIELDS = ['state', 'changedAt', 'scanAt', 'offeredIds', 'declinedIds', 'shownKinds', 'summary', 'places', 'override'];
+
+export const AcceptRefusal = Object.freeze({ NONE: 'none', CHANGED: 'changed' });
+
+// Writes the listed fields onto the workspace's record and keeps the rest; a decline or settle closes its re-opened places.
+// Pending entries without accepted ids are dropped from the row.
+function applyOffer(row, tenantId, patch) {
+  const record = Object.assign({}, offerRecordOf(row, tenantId));
+  for (const field of OFFER_FIELDS) if (patch[field] !== undefined) record[field] = patch[field];
+  if (patch.state === OfferState.DECLINED || patch.state === OfferState.SETTLED) record.places = [];
+  row.historyOffers = Object.assign({}, offerMapOf(row), { [tenantId]: record });
+  if (Array.isArray(row.pendingHistory)) row.pendingHistory = row.pendingHistory.filter((e) => e != null && hasSessionIds(e));
+  return record;
+}
+
+// A rule or New folders now sends `place` to these workspaces: each recorded offer is scanned again. Only an offer
+// already shown (declined or settled, or a scan already scoped by one) narrows to the place; any other scans in full.
+function reopenOffers(row, tenantIds, place) {
+  for (const id of tenantIds) {
+    const record = offerRecordOf(row, id);
+    if (record == null) continue;
+    const places = Array.isArray(record.places) ? record.places : [];
+    const scoped = record.state === OfferState.DECLINED || record.state === OfferState.SETTLED || places.length > 0;
+    const known = places.some((p) => p != null && p.kind === place.kind && p.match === place.match);
+    record.state = OfferState.RESCAN;
+    delete record.scanAt;
+    record.places = !scoped ? [] : known ? places : places.concat([place]);
+  }
+}
+
+// One workspace's offer record, `patch` ⊆ OFFER_FIELDS or a function of the fresh (record|null, row) that returns one;
+// returns the stored record, or null without the account or when the function returns null (nothing is written).
+export async function recordOffer(key, tenantId, patch, deps = {}) {
+  return mutate(deps, () => {
+    const index = readIndexForMutation();
+    const found = index.accounts.find((a) => a.key === key);
+    if (!found) return null;
+    const decided = typeof patch === 'function' ? patch(offerRecordOf(found, tenantId), found) : patch;
+    if (decided == null) return null;
+    const record = applyOffer(found, tenantId, decided);
+    writeIndex(index);
+    return record;
+  });
+}
+
+// The same `patch` (⊆ OFFER_FIELDS) on several of one account's workspaces in one write; the stored records, or null without the account.
+export async function recordOffers(key, tenantIds, patch, deps = {}) {
+  return mutate(deps, () => {
+    const index = readIndexForMutation();
+    const found = index.accounts.find((a) => a.key === key);
+    if (!found) return null;
+    const records = tenantIds.map((tenantId) => applyOffer(found, tenantId, patch));
+    writeIndex(index);
+    return records;
+  });
+}
+
+// The kinds the printed question showed as hidden; a record from before they were recorded counts as all of them.
+function shownKindsOf(record) {
+  const shown = record.shownKinds;
+  return Array.isArray(shown) && shown.every((kind) => KINDS.indexOf(kind) !== -1) ? shown : KINDS;
+}
+
+// A yes to the printed question whose token is `token`: owes exactly its shown ids, hiding the kinds hidden now, and
+// settles the offer. → { ids, refused: AcceptRefusal value | null }; a refusal writes nothing.
+export async function acceptOffer(key, tenantId, token, nowIso, deps = {}) {
+  return mutate(deps, () => {
+    const index = readIndexForMutation();
+    const found = index.accounts.find((a) => a.key === key);
+    const record = found ? offerRecordOf(found, tenantId) : null;
+    const ids = record == null ? [] : offerIdsOf(record.offeredIds);
+    if (ids.length === 0) return { ids: [], refused: AcceptRefusal.NONE };
+    const shown = shownKindsOf(record);
+    // Only printing the question records DECLINED; its token binds the shown ids and the kinds it showed as hidden.
+    if (record.state !== OfferState.DECLINED || token !== offerToken(ids, shown)) return { ids: [], refused: AcceptRefusal.CHANGED };
+    const kinds = kindsOf(anonymizationFor(found, tenantId));
+    if (!owe(found, tenantId, ids, kinds, nowIso, record.override === true, changedAtOf(found, tenantId))) return { ids: [], refused: AcceptRefusal.NONE };
+    writeIndex(index);
+    return { ids, refused: null };
+  });
+}
+
+// Owes `ids` to the workspace, hiding `kinds`, and settles its offer under `changedAt`.
+// `override` null keeps an existing entry's flag. → false when the account no longer has the workspace, which gets no entry.
+function owe(found, tenantId, ids, kinds, nowIso, override, changedAt) {
+  if (!requestHistory(found, tenantId, ids, nowIso, { override, kinds }).some((e) => e.tenantId === tenantId)) return false;
+  const record = offerRecordOf(found, tenantId);
+  applyOffer(found, tenantId, {
+    state: OfferState.SETTLED,
+    changedAt,
+    declinedIds: offerIdsOf(record == null ? null : record.declinedIds).filter((id) => ids.indexOf(id) === -1),
+  });
+  return true;
+}
+
+// A no-ask workspace's shown ids, owed and settled without a question (R4) under the fresh whoami's `changedAt`; only a
+// yes decides an entry's override. → { ids }, empty when nothing was owed.
+export async function owePastSessions(key, tenantId, ids, kinds, nowIso, changedAt, deps = {}) {
+  return mutate(deps, () => {
+    const index = readIndexForMutation();
+    const found = index.accounts.find((a) => a.key === key);
+    // A pending --tenant entry uploads unrouted, so new ids wait, unsettled, until it settles.
+    const overridden = found && pendingHistoryOf(found).some((e) => e.tenantId === tenantId && e.override === true);
+    if (!found || overridden || !owe(found, tenantId, ids, kinds, nowIso, null, changedAt)) return { ids: [] };
+    writeIndex(index);
+    return { ids };
   });
 }
 
@@ -439,6 +598,7 @@ export async function setWorkspaceRule(key, { kind, match, label = null, tenantI
     if (!found) throw new UserError('No such linked account.');
     const stored = Array.isArray(found.workspaceRules) ? found.workspaceRules.slice() : [];
     const existing = rulesOf({ workspaceRules: stored }).find((r) => r.kind === kind && r.match === match);
+    const before = existing == null ? [] : ruleRequestIds(found, existing.tenantIds);
     const rule = {
       kind,
       match,
@@ -455,8 +615,7 @@ export async function setWorkspaceRule(key, { kind, match, label = null, tenantI
       n = stored.length;
     }
     found.workspaceRules = stored;
-    // Every workspace the rule sends to is owed its history; the worker skips what it already has (lib/pending-history.mjs).
-    requestHistory(found, ruleRequestIds(found, tenantIds), new Date().toISOString());
+    reopenOffers(found, gainedIds(before, ruleRequestIds(found, tenantIds)), { kind, match });
     writeIndex(index);
     return { index: n, rule };
   });
@@ -473,7 +632,6 @@ export async function removeWorkspaceRule(key, n, deps = {}) {
     const rule = Number.isInteger(position) ? rulesOf(found).find((r) => r.index === position) : null;
     if (rule == null) throw new UserError(`There is no rule ${n}. Ask the settings skill to list the rules.`);
     found.workspaceRules.splice(position - 1, 1);
-    requestHistory(found, removalRequestIds(found), new Date().toISOString());
     writeIndex(index);
     return rule;
   });
@@ -488,8 +646,6 @@ export async function restoreRouting(key, { expected, before }, deps = {}) {
     if (!sameRouting(routingOf(found), expected)) return 'changed';
     found.workspaceRules = before.workspaceRules;
     if (before.newFolders == null) delete found.newFolders; else found.newFolders = before.newFolders;
-    // Every workspace the restored rules or New folders reach is owed its history; over-requesting is harmless.
-    requestHistory(found, removalRequestIds(found), new Date().toISOString());
     writeIndex(index);
     return 'restored';
   });
@@ -507,15 +663,25 @@ export async function removeAccount(key, deps = {}) {
   });
 }
 
+const objectOrNull = (value) => (value != null && typeof value === 'object' && !Array.isArray(value) ? value : null);
+
+// A row's workspace fields as a session carries them: a non-object reads as null, a non-array rule list as [].
+export function rowSessionFields(row) {
+  return {
+    tenants: Array.isArray(row.tenants) ? row.tenants : null,
+    anonymization: objectOrNull(row.anonymization),
+    newFolders: objectOrNull(row.newFolders),
+    workspaceRules: Array.isArray(row.workspaceRules) ? row.workspaceRules : [],
+  };
+}
+
 function sessionFor(a, auth) {
   return {
     key: a.key,
     email: a.email,
     name: a.name,
     tenantName: a.tenantName,
-    tenants: Array.isArray(a.tenants) ? a.tenants : null,
-    newFolders: a.newFolders != null && typeof a.newFolders === 'object' ? a.newFolders : null,
-    workspaceRules: Array.isArray(a.workspaceRules) ? a.workspaceRules : [],
+    ...rowSessionFields(a),
     // Always null on the base session: only a per-workspace clone sets it, and the row's own
     // web-side tenantId never becomes X-Beezi-Tenant.
     tenantId: null,
@@ -528,7 +694,7 @@ function sessionFor(a, auth) {
 
 /**
  * The object every fan-out site loops over: one { key, email, name, tenantName, tenants,
- * newFolders, workspaceRules, tenantId: null, token, clientId } per account that can currently
+ * anonymization, newFolders, workspaceRules, tenantId: null, token, clientId } per account that can currently
  * produce a token. An account that cannot is DROPPED, never thrown — a transient failure must cost
  * one account, not the whole hook.
  *
@@ -543,15 +709,25 @@ function sessionFor(a, auth) {
  *
  * The concurrent first pass stays, because it is free in the common case and not in the rare one:
  * getAuthentication answers `ready` BEFORE acquiring any lock when the stored token is still
- * fresh, so an ordinary tick takes no locks at all and the credential read — a PowerShell spawn on
- * Windows, inside a hook budget with room for one — is not multiplied by the number of accounts.
- * Only simultaneous expiry serializes, and that path is network-bound anyway.
+ * fresh, so an ordinary tick takes no locks at all. Only simultaneous expiry serializes, and that
+ * path is network-bound anyway.
+ *
+ * THE GUARD RUNS ONCE, HERE. Each credential read is a PowerShell spawn on Windows (~1.1 s), and
+ * the environment guard itself reads every account's blob. Left to getAuthentication it ran once
+ * per account, so N accounts cost N·(N+1) reads (6 for two accounts); checked once and passed down
+ * as `guardChecked`, they cost N for the guard plus N for the tokens. A refusal drops every
+ * account, exactly as N refusals from getAuthentication did.
  */
 export async function linkedSessions(deps = {}) {
   const { getAuthentication } = await import('./token.mjs');
+  const { checkEnvironment, shouldCheckEnvironment } = await import('./env-guard.mjs');
+  if (shouldCheckEnvironment(deps, 'getCredentials', 'checkEnvironment')) {
+    const guard = (deps.checkEnvironment || checkEnvironment)();
+    if (guard.status !== 'ok' && guard.status !== 'migrated') return [];
+  }
   const linked = (await listAccounts(deps)).filter((a) => a.status === AccountStatus.LINKED);
   const authenticate = async (a) => {
-    try { return await getAuthentication(a.key, deps); } catch (error) { return null; }
+    try { return await getAuthentication(a.key, deps, { guardChecked: true }); } catch (error) { return null; }
   };
   const first = await Promise.all(linked.map(authenticate));
   const sessions = [];

@@ -1,8 +1,9 @@
 import fs from 'fs';
 import path from 'path';
 import { codexSessionsDir } from './paths.mjs';
-import { scanRecords } from './session-name-codex.mjs';
-import { ROLLOUT_HEAD_BYTES, ROLLOUT_RE } from './transcript-codex.mjs';
+import { scanNumberedRecords } from './session-name-codex.mjs';
+import { ROLLOUT_HEAD_BYTES } from './transcript-codex.mjs';
+import { ROLLOUT_RE } from './rollout-file.mjs';
 import { orDefault } from './compat.mjs';
 
 // Codex writes a subagent to its OWN top-level rollout under ~/.codex/sessions, not nested under the
@@ -144,14 +145,19 @@ function str(v) {
 // Parse a bounded head of a rollout into records. Only the prefix matters here, and the prefix does
 // not scale with the session, so this never reads the whole file.
 //
-// Built on scanRecords rather than repeating it: that generator stops at the first record the caller
+// Built on scanNumberedRecords rather than repeating it: that generator stops at the first record the caller
 // stops asking for, and decodes through a streaming TextDecoder so a multi-byte UTF-8 sequence
 // straddling a chunk boundary does not become U+FFFD. A local `buf.toString()` here had exactly that
 // bug, and read the whole byte window before honouring maxRecords.
-export function readRolloutHead(transcriptPath, { maxBytes = HEAD_BYTES, maxRecords = HEAD_RECORDS } = {}) {
+export function readRolloutHead(transcriptPath, options) {
+  return readNumberedHead(transcriptPath, options).map((entry) => entry.rec);
+}
+
+// readRolloutHead with each record's physical line, as [{ rec, line }].
+function readNumberedHead(transcriptPath, { maxBytes = HEAD_BYTES, maxRecords = HEAD_RECORDS } = {}) {
   const out = [];
-  for (const rec of scanRecords(transcriptPath, { maxBytes })) {
-    out.push(rec);
+  for (const entry of scanNumberedRecords(transcriptPath, { maxBytes })) {
+    out.push(entry);
     if (out.length >= maxRecords) break;
   }
   return out;
@@ -185,14 +191,22 @@ function walkSubagentRollouts(root, { sinceMs = null, maxReads = 500 } = {}, vis
   // Counts files OPENED, not files matched. Bounding matches would be no bound at all: a machine
   // with thousands of rollouts and no subagents is exactly the case that never hits a match cap.
   let reads = 0;
-  const walk = (dir, depth) => {
+  const floor = sinceMs == null ? null : dateFloor(sinceMs);
+  // `date` is the [year, month, day] prefix this directory's path spells, or null once a name on the
+  // way down is not a number (such a subtree is walked whole).
+  const walk = (dir, depth, date) => {
     if (depth > 4 || reads >= maxReads) return;
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
       if (reads >= maxReads) return;
       const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) { walk(full, depth + 1); continue; }
+      if (entry.isDirectory()) {
+        const next = date !== null && depth < 3 && /^\d+$/.test(entry.name) ? date.concat(Number(entry.name)) : null;
+        if (next !== null && floor !== null && endsBefore(next, floor)) continue;
+        walk(full, depth + 1, next);
+        continue;
+      }
       if (!ROLLOUT_RE.test(entry.name)) continue;
       // mtime first: it is one stat, and it rejects most of the tree before any file is opened.
       let mtimeMs;
@@ -205,7 +219,26 @@ function walkSubagentRollouts(root, { sinceMs = null, maxReads = 500 } = {}, vis
       visit(identity, full, mtimeMs, entry.name);
     }
   };
-  walk(root, 0);
+  walk(root, 0, []);
+}
+
+// The earliest sessions/<yyyy>/<mm>/<dd> directory a rollout created at or after `sinceMs` can sit
+// in. Codex names the directory by LOCAL date, which this process may not share with the one that
+// wrote it, so the floor is the UTC date a day earlier: no offset (UTC-12 to UTC+14) reaches past it.
+function dateFloor(sinceMs) {
+  const d = new Date(sinceMs - 24 * 60 * 60 * 1000);
+  if (!Number.isFinite(d.getTime())) return null;
+  return [d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate()];
+}
+
+// Does the date prefix `parts` (year, then month, then day) end before `floor` does? A directory is
+// skipped only then; an equal prefix may still hold days at or after the floor.
+function endsBefore(parts, floor) {
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i] < floor[i]) return true;
+    if (parts[i] > floor[i]) return false;
+  }
+  return false;
 }
 
 // Does this subagent rollout belong to `sessionId`?
@@ -227,7 +260,7 @@ function belongsTo(identity, sessionId) {
 }
 
 function foundEntry(identity, full, name) {
-  return { agentId: orDefault(identity.ownThreadId, name.replace(/\.jsonl$/, '')), path: full };
+  return { agentId: orDefault(identity.ownThreadId, name.replace(/\.jsonl(\.zst)?$/, '')), path: full };
 }
 
 export function findSubagentRollouts(sessionId, { sinceMs = null, sessionsDir = null, maxReads = 500 } = {}) {
@@ -273,15 +306,18 @@ export function rolloutStartedAt(transcriptPath) {
 // billed as one — unreadable, not a subagent, or a fork whose replayed prefix could not be
 // delimited. The caller treats all three the same way (skip), so they are one return value.
 export function inspectSubagentRollout(transcriptPath) {
-  const records = readRolloutHead(transcriptPath);
+  const entries = readNumberedHead(transcriptPath);
+  const records = entries.map((entry) => entry.rec);
   if (records.length === 0) return null;
 
   const identity = subagentIdentityFrom(records);
   if (!identity) return null;
 
-  const forkBoundaryLine = forkPrefixBoundary(records);
-  if (forkBoundaryLine === null) return null;
+  const boundary = forkPrefixBoundary(records);
+  if (boundary === null) return null;
 
+  // computeDelta's cursor counts physical lines, so blank and malformed prefix lines count too.
+  const forkBoundaryLine = boundary === 0 ? 0 : entries[boundary].line;
   return { forkBoundaryLine, ...identity };
 }
 

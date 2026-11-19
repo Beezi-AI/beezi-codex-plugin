@@ -2,14 +2,25 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { runWatchPass, loadObservations, observationFor } from '../lib/rollout-watcher.mjs';
+import { runWatchPass, loadObservations, saveObservations, observationFor } from '../lib/rollout-watcher.mjs';
 import { makeMachine as sandboxMachine, uuid } from '../tools/suite-fixtures.mjs';
-import { accountSession, TEST_KEY } from '../tools/account-fixtures.mjs';
+import { accountSession, linkAccount, TEST_KEY } from '../tools/account-fixtures.mjs';
+import { runAudit } from '../lib/session-audit.mjs';
+import { BackfillSessionStatus } from '../lib/audit-flush.mjs';
+import { OfferState } from '../lib/history-offer.mjs';
+import { runCheckpoint } from '../lib/checkpoint.mjs';
+import { queueDir } from '../lib/paths.mjs';
+import { ENDPOINTS } from '../lib/config.mjs';
+import { writeTrackingState } from '../lib/tracking.mjs';
+import { listUploadDue } from '../lib/upload-due.mjs';
 
 // The pass resolves every linked account and hands the whole list to runCheckpoint, which fans the
 // one delta out into each of their queues. `linkedSessions` is therefore the seam that says
 // whether this machine is linked at all.
 const SESSION = accountSession(TEST_KEY, 'token');
+// Path A's checkpoints are local-only and queue for the accounts in the index (no credential read),
+// so the pass also asks the index: this is its answer, the same account, linked and tokenless.
+const ROW = { key: SESSION.key, email: SESSION.email, name: SESSION.name, tenantName: SESSION.tenantName, clientId: SESSION.clientId, status: 'linked' };
 
 
 // R2's eligibility matrix, driven through the watcher rather than through the coverage core.
@@ -53,6 +64,7 @@ function passDeps(overrides) {
   const deps = {
     now: () => NOW,
     linkedSessions: async () => [SESSION],
+    listAccounts: async () => [ROW],
     runCheckpoint: async (input, _d, options) => {
       calls.checkpoints.push({ id: input.session_id, options });
       return { outcome: 'committed', enqueued: 1, skipped: {} };
@@ -62,7 +74,8 @@ function passDeps(overrides) {
     fetchCoverage: async (ids) => { calls.coverageAsks.push(ids); return new Map(); },
     loadCoverageCheckpoints: () => ({ version: 1, sessions: {} }),
     loadLedger: () => ({ sessions: {}, unreadable: {} }),
-    readTrackingState: () => null,
+    // Linked at the epoch, so every rollout here is written after link (Path B's live cutoff).
+    readTrackingState: () => ({ linkedAt: '1970-01-01T00:00:00.000Z' }),
     isLiveTrackingAllowed: () => true,
     yieldControl: async () => {},
     ...overrides,
@@ -242,7 +255,8 @@ test('10. an unestablished QUIET session goes down the sync route, not a direct 
   assert.equal(calls.checkpoints.length, 0, 'no direct replay of history');
   // One repair pass PER ACCOUNT, each naming the account it uploads to: the audit uploads to the
   // account it was given, so a second linked workspace would never have its history repaired.
-  assert.deepEqual(calls.audits, [{ mode: 'sync', liveOnly: true, key: SESSION.key }], 'exactly one sync-mode audit, for the one linked account');
+  // drainQueue false: the upload worker drains the queue, never the watcher's history pass.
+  assert.deepEqual(calls.audits.map(({ queuedBefore, ...rest }) => rest), [{ scope: 'live', liveOnly: true, key: SESSION.key, drainQueue: false }], 'exactly one audit, for the one linked account');
   assert.equal(out.history.length, 1, 'one audit result per linked account is surfaced');
 });
 
@@ -292,7 +306,7 @@ test('13. an audit-only tenant gets no live capture from the watcher', async (t)
 
   assert.equal(calls.checkpoints.length, 0, 'no live checkpoint on a dark tenant');
   // The history route still runs, asking liveOnly so runAudit refuses an audit-only tenant itself (it alone knows the server's verdict).
-  assert.deepEqual(calls.audits, [{ mode: 'sync', liveOnly: true, key: SESSION.key }]);
+  assert.deepEqual(calls.audits.map(({ queuedBefore, ...rest }) => rest), [{ scope: 'live', liveOnly: true, key: SESSION.key, drainQueue: false }]);
 });
 
 test('14. a missing tracking cache fails OPEN, matching lib/tracking.mjs\'s documented posture', async (t) => {
@@ -369,4 +383,317 @@ test('17. a checkpoint that throws is contained — the pass reports it and keep
   assert.equal(out.errors, 1);
   assert.equal(out.succeeded, 1);
   assert.equal(observationFor(loadObservations({}), bad), null, 'and the failure is retried next pass');
+});
+
+// ── the quiet pass sends only what live tracking would ──────────────────────────────────────
+
+const LINKED_AT = NOW - 5 * 60 * 60 * 1000;
+const HOUR = 60 * 60 * 1000;
+
+// The real runAudit behind the watcher's seam, with every network and disk reader it uses stubbed.
+function auditBench(rollouts) {
+  const posted = [];
+  const handle = { verify: () => ({ ok: true }), renew: () => ({ ok: true }), release: () => ({ ok: true }) };
+  const deps = {
+    now: () => NOW,
+    acquireLockImpl: () => ({ ok: true, handle }),
+    linkedSessions: async () => [SESSION],
+    getDefaultKey: async () => SESSION.key,
+    whoamiImpl: async () => ({ valid: true, trackingMode: 'live', backfillCompleted: false }),
+    recordWhoamiImpl: () => {},
+    readTrackingStateImpl: () => ({ trackingMode: 'live', backfillCompleted: false, linkedAt: new Date(LINKED_AT).toISOString() }),
+    listRollouts: () => rollouts,
+    resolveTranscriptByCwdImpl: () => null,
+    readStateImpl: () => null,
+    readChatgptAuthImpl: () => null,
+    readBillingConfigImpl: () => null,
+    flushQueueImpl: async () => ({ flushed: 0, failed: 0, deferred: 0, unreadable: 0, trackingDisabled: false, lastError: null }),
+    fetchCoverageImpl: async () => new Map(),
+    loadCoverageCheckpointsImpl: () => ({ version: 1, sessions: {} }),
+    saveCoverageCheckpointsImpl: () => true,
+    loadLedgerImpl: () => ({ version: 1, identity: null, sessions: {}, unreadable: {}, complete: false, updatedAt: null }),
+    saveLedgerImpl: () => {},
+    rolloutStartedAtImpl: () => null,
+    computeSessionTimelineImpl: () => null,
+    postSessionErrorImpl: async () => ({ reported: true }),
+    runCheckpointImpl: async (input, _d, options) => {
+      options.sink({ segmentId: `${input.session_id}:0-1`, sessionId: input.session_id, remote: 'r', branch: 'main' });
+      return { outcome: 'committed', enqueued: 1, flush: null, sessionErrors: [], agents: {}, skipped: { noRemote: 0, emitFailed: 0, deltaFailed: false } };
+    },
+    flushBackfillChunksImpl: async (groups) => {
+      for (const g of groups) posted.push(g.sessionId);
+      const bySession = new Map(groups.map((g) => [g.sessionId, { status: BackfillSessionStatus.ACCEPTED, reason: null }]));
+      return { chunks: 1, stored: groups.length, skipped: 0, timelines: 0, timelinesDropped: 0, itemErrors: 0, unattributed: 0, permanentRejections: 0, bySession, halt: null, lastError: null };
+    },
+  };
+  return { deps, posted };
+}
+
+function quietPair(m) {
+  const before = uuid(90);
+  const after = uuid(91);
+  const rollouts = [[before, LINKED_AT - HOUR], [after, LINKED_AT + HOUR]].map(([id, mtimeMs]) => ({
+    sessionId: id, transcriptPath: writeRollout(m, id, { mtimeMs }), cwd: '/repo', mtimeMs, size: 64,
+  }));
+  return { before, after, rollouts };
+}
+
+test('19. a beezi_login-linked machine with idle pre-link history: a tick posts only the post-link session', async (t) => {
+  const m = makeMachine(t);
+  linkAccount(m.home, TEST_KEY, { linkedAt: new Date(LINKED_AT).toISOString() });
+  const { after, rollouts } = quietPair(m);
+  const bench = auditBench(rollouts);
+  const { deps, calls } = passDeps({
+    runAudit: async (_d, options) => { calls.audits.push(options); return runAudit(bench.deps, options); },
+  });
+
+  await runWatchPass(deps, opts(m));
+
+  assert.deepEqual(bench.posted, [after]);
+});
+
+test('20. "Not now" never gates live: a declined post-link session is still posted', async (t) => {
+  const m = makeMachine(t);
+  const { after, rollouts } = quietPair(m);
+  linkAccount(m.home, TEST_KEY, {
+    linkedAt: new Date(LINKED_AT).toISOString(),
+    historyOffers: { [`t-${TEST_KEY}`]: { state: OfferState.DECLINED, changedAt: null, offeredIds: [after], declinedIds: [after] } },
+  });
+  const bench = auditBench(rollouts);
+  const { deps, calls } = passDeps({
+    runAudit: async (_d, options) => { calls.audits.push(options); return runAudit(bench.deps, options); },
+  });
+
+  await runWatchPass(deps, opts(m));
+
+  assert.deepEqual(bench.posted, [after]);
+  assert.equal(calls.audits.length, 1);
+  assert.equal('declinedSessionIds' in calls.audits[0], false);
+});
+
+// ── Path B applies the live cutoff: last write at or after each workspace's link or join ─────
+
+const MINUTE = 60 * 1000;
+const linkedAtState = (ms) => () => ({ linkedAt: new Date(ms).toISOString() });
+
+test('21. a session last written 10 minutes before link, then "Not now": the next pass sends nothing of it', async (t) => {
+  const m = makeMachine(t);
+  const id = uuid(92);
+  const link = NOW - 5 * MINUTE;
+  writeRollout(m, id, { mtimeMs: link - 10 * MINUTE });
+  linkAccount(m.home, TEST_KEY, {
+    linkedAt: new Date(link).toISOString(),
+    historyOffers: { [`t-${TEST_KEY}`]: { state: OfferState.DECLINED, changedAt: null, offeredIds: [id], declinedIds: [id] } },
+  });
+  const { deps, calls } = passDeps({ readTrackingState: linkedAtState(link) });
+
+  const out = await runWatchPass(deps, opts(m));
+
+  assert.equal(calls.checkpoints.length, 0, 'a pre-link session is past, not live');
+  assert.equal(calls.coverageAsks.length, 0);
+  assert.equal(calls.audits.length, 0);
+  assert.equal(out.established, 0);
+});
+
+test('22. a session written after link is still established and sent', async (t) => {
+  const m = makeMachine(t);
+  const id = uuid(93);
+  const link = NOW - 5 * MINUTE;
+  writeRollout(m, id, { mtimeMs: link + 2 * MINUTE });
+  const { deps, calls } = passDeps({ readTrackingState: linkedAtState(link) });
+
+  const out = await runWatchPass(deps, opts(m));
+
+  assert.deepEqual(calls.checkpoints.map((c) => c.id), [id]);
+  assert.equal(calls.checkpoints[0].options.startCursor, 0);
+  assert.equal(out.established, 1);
+});
+
+test('23. an unknown link time is past: nothing is established', async (t) => {
+  const m = makeMachine(t);
+  writeRollout(m, uuid(94), { mtimeMs: NOW - MINUTE });
+  const { deps, calls } = passDeps({ readTrackingState: () => null });
+
+  await runWatchPass(deps, opts(m));
+
+  assert.equal(calls.checkpoints.length, 0);
+});
+
+test('24. on an account in several workspaces, a later join is that workspace\'s cutoff', async (t) => {
+  const m = makeMachine(t);
+  const link = NOW - 60 * MINUTE;
+  const joined = NOW - 5 * MINUTE;
+  const multi = { ...SESSION, tenants: [{ id: 'A' }, { id: 'B', joinedAt: new Date(joined).toISOString() }] };
+  const before = uuid(95);
+  const after = uuid(96);
+  writeRollout(m, before, { mtimeMs: joined - 2 * MINUTE });
+  writeRollout(m, after, { mtimeMs: joined + MINUTE });
+  const { deps, calls } = passDeps({
+    linkedSessions: async () => [multi],
+    readTrackingState: linkedAtState(link),
+    flushQueue: async () => ({ flushed: 0, failed: 0 }),
+  });
+
+  await runWatchPass(deps, opts(m));
+
+  // Only the post-join session reaches the coverage step; the pre-join one is past for B and never asked about.
+  assert.deepEqual(Array.from(new Set(calls.coverageAsks.flat())), [after]);
+  assert.equal(calls.checkpoints.some((c) => c.id === before), false);
+});
+
+// ── Path A cuts each workspace at its own link time ─────────────────────────────────────────
+
+test('25. Path A passes the session\'s last write as writtenAtMs; Path B does not', async (t) => {
+  const m = makeMachine(t);
+  const established = uuid(97);
+  const fresh = uuid(98);
+  writeRollout(m, established, { mtimeMs: NOW - 2000 });
+  writeCursor(m, established, 4);
+  writeRollout(m, fresh, { mtimeMs: NOW - 1000 });
+  const { deps, calls } = passDeps({});
+
+  await runWatchPass(deps, opts(m));
+
+  const byId = new Map(calls.checkpoints.map((c) => [c.id, c.options]));
+  assert.equal(byId.get(established).writtenAtMs, NOW - 2000);
+  assert.equal('writtenAtMs' in byId.get(fresh), false);
+});
+
+const KEY_B = 'b2c3d4e5';
+const LINK_A = NOW - 60 * MINUTE;
+const LINK_B = NOW - 50 * MINUTE;
+
+// The real runCheckpoint behind the watcher's seam, for accounts A and B. It is local-only: reports
+// stay queued, the session is marked due for the upload worker, and nothing is posted or drained.
+function twoAccountBench(m) {
+  linkAccount(m.home, TEST_KEY);
+  linkAccount(m.home, KEY_B);
+  const bearers = [];
+  const drained = [];
+  const timeline = path.join(m.home, 'timeline.jsonl');
+  const record = (minute, type) => ({ timestamp: `2026-01-01T00:0${minute}:00.000Z`, type: 'event_msg', payload: { type, message: 'go' } });
+  fs.writeFileSync(timeline, [record(0, 'user_message'), record(1, 'agent_message'), record(2, 'agent_message')]
+    .map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const accounts = async () => [accountSession(TEST_KEY, 'tok-a'), accountSession(KEY_B, 'tok-b')];
+  const seams = {
+    linkedSessions: accounts,
+    resolveTranscript: (input) => ({ transcriptPath: timeline, sessionId: input.session_id }),
+    computeDelta: () => ({ nextCursor: 4, segments: [{
+      repoRoot: '/repo', branch: 'main', fromLine: 1, toLine: 4,
+      stats: {
+        models: { 'gpt-5.2-codex': { token_input: 10, token_output: 5, token_cache_read: 0, token_cache_creation: 0, requests: 1 } },
+        token_total: 15, token_input: 10, token_output: 5, token_cache: 0, duration_sec: 12,
+        code_changes: { files_changed: 0, lines_added: 0, lines_removed: 0, by_extension: {} },
+        operations: {}, started_at: '2026-01-01T00:00:00.000Z', ended_at: '2026-01-01T00:00:12.000Z',
+      },
+    }], apiErrorEvents: [] }),
+    gitImpl: () => 'https://host/org/repo.git',
+    fetchImpl: async (url, init) => {
+      if (!String(url).endsWith(ENDPOINTS.sessionsTimeline)) throw new Error('offline');
+      bearers.push(init.headers.Authorization);
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+    drainRateLimitSnapshots: async (key) => { drained.push(key); return { posted: 0 }; },
+  };
+  const { deps } = passDeps({
+    linkedSessions: accounts,
+    listAccounts: undefined,
+    maybeSpawnUploadWorker: () => 'disabled',
+    runCheckpoint: (input, d, options) => runCheckpoint(input, { ...d, ...seams, maybeSpawnUploadWorker: () => 'disabled' }, options),
+  });
+  return { deps, bearers, drained };
+}
+
+const queued = (key) => {
+  try { return fs.readdirSync(queueDir(key)); } catch { return []; }
+};
+
+function linkTwoAccounts(m, id, mtimeMs) {
+  writeTrackingState(TEST_KEY, { linkedAt: new Date(LINK_A).toISOString() });
+  writeTrackingState(KEY_B, { linkedAt: new Date(LINK_B).toISOString() });
+  writeRollout(m, id, { mtimeMs });
+  writeCursor(m, id, 0);
+}
+
+test('26. an established session last written between two links is queued for the earlier account only', async (t) => {
+  const m = makeMachine(t);
+  const id = uuid(99);
+  linkTwoAccounts(m, id, LINK_A + 5 * MINUTE);
+  const bench = twoAccountBench(m);
+
+  const out = await runWatchPass(bench.deps, opts(m));
+
+  assert.equal(out.succeeded, 1);
+  assert.ok(queued(TEST_KEY).length > 0, 'A gets the segments');
+  assert.deepEqual(queued(KEY_B), [], 'B, linked after the last write, gets no file');
+  // One drainer: the watcher posts no timeline and drains no rate-limit row; the worker owes both.
+  assert.deepEqual(bench.bearers, []);
+  assert.deepEqual(bench.drained, []);
+  assert.deepEqual(listUploadDue().map((e) => [e.sessionId, e.timeline]), [[id, true]]);
+});
+
+test('27. once the session is written again after the later link, the next pass queues for both', async (t) => {
+  const m = makeMachine(t);
+  const id = uuid(100);
+  linkTwoAccounts(m, id, LINK_A + 5 * MINUTE);
+  await runWatchPass(twoAccountBench(m).deps, opts(m));
+
+  writeRollout(m, id, { mtimeMs: LINK_A + 20 * MINUTE });
+  const bench = twoAccountBench(m);
+  await runWatchPass(bench.deps, opts(m));
+
+  assert.ok(queued(KEY_B).length > 0, 'the resumed session is live for B');
+  assert.deepEqual(bench.bearers, [], 'the upload worker, not the watcher, sends it');
+});
+
+test('28. an established session last written before every link is observed without a checkpoint, freeing its slot', async (t) => {
+  const m = makeMachine(t);
+  const old = uuid(101);
+  const recent = uuid(102);
+  writeRollout(m, old, { mtimeMs: NOW - 20 * MINUTE });
+  writeCursor(m, old, 4);
+  writeRollout(m, recent, { mtimeMs: NOW - MINUTE });
+  writeCursor(m, recent, 4);
+  // recent has an earlier observation, so oldest-observation-first puts old in the first pass's one slot.
+  const seeded = loadObservations({});
+  seeded.sessions[recent] = { mtimeMs: NOW - 5 * MINUTE, size: 0, at: NOW - 5 * MINUTE };
+  saveObservations(seeded);
+  const { deps, calls } = passDeps({ readTrackingState: linkedAtState(NOW - 10 * MINUTE) });
+
+  await runWatchPass(deps, opts(m, { maxSessions: 1 }));
+  assert.deepEqual(calls.checkpoints, []);
+  assert.equal(observationFor(loadObservations({}), old).mtimeMs, NOW - 20 * MINUTE);
+
+  await runWatchPass(deps, opts(m, { maxSessions: 1 }));
+  assert.deepEqual(calls.checkpoints.map((c) => c.id), [recent]);
+});
+
+test('M5: a LINKED account with no usable token right now still holds the settle line at its earlier link', async (t) => {
+  const m = makeMachine(t);
+  const id = uuid(105);
+  const TOKENLESS = 'c3d4e5f6';
+  const links = { [TEST_KEY]: NOW - 10 * MINUTE, [TOKENLESS]: NOW - 60 * MINUTE };
+  linkAccount(m.home, TEST_KEY);
+  linkAccount(m.home, TOKENLESS);
+  writeRollout(m, id, { mtimeMs: NOW - 30 * MINUTE });
+  writeCursor(m, id, 4);
+  // The real index read: it is what holds the tokenless account.
+  const { deps, calls } = passDeps({ listAccounts: undefined, readTrackingState: (key) => ({ linkedAt: new Date(links[key]).toISOString() }) });
+
+  await runWatchPass(deps, opts(m));
+
+  assert.deepEqual(calls.checkpoints.map((c) => [c.id, c.options.writtenAtMs]), [[id, NOW - 30 * MINUTE]]);
+});
+
+test('29. a child-scheduled root with no stat of its own is cut at its newest moved child\'s write', async (t) => {
+  const m = makeMachine(t);
+  const root = uuid(103);
+  const child = uuid(104);
+  writeRollout(m, child, { mtimeMs: NOW - 3000, subagentOf: root });
+  writeCursor(m, root, 4);
+  const { deps, calls } = passDeps({});
+
+  await runWatchPass(deps, opts(m));
+
+  assert.deepEqual(calls.checkpoints.map((c) => [c.id, c.options.writtenAtMs]), [[root, NOW - 3000]]);
 });

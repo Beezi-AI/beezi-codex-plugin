@@ -22,10 +22,14 @@ import {
   legacyCredentialsFile,
   billingConfigFile,
   hookLauncherDir,
+  uploadWorkerStatusFile,
+  uploadDueDir,
+  uploadDueFile,
   codexHome,
   codexSessionsDir,
   KNOWN_ENVIRONMENTS,
   environment,
+  naming,
   BEEZI_ENV,
   ENV_API_BASE,
 } from '../lib/paths.mjs';
@@ -252,6 +256,21 @@ test('BEEZI_ENV on a build with NO env.json still moves the namespace', () => {
   assert.equal(r.apiBase, null);
 });
 
+// ── the plugin's own name ─────────────────────────────────────────────────────────────────────
+
+test('syncCommand names the production plugin with no variant environment', () => {
+  assert.equal(naming.pluginName(), 'beezi');
+  assert.equal(naming.syncCommand(), '$beezi:sync');
+});
+
+test('syncCommand names the variant plugin, as make-variant.sh names it', async (t) => {
+  // A fresh module instance, because BEEZI_ENV is read once at module load.
+  withEnv(t, 'BEEZI_ENV', 'staging');
+  const fresh = await import('../lib/paths.mjs?sync-command=staging');
+  assert.equal(fresh.naming.pluginName(), 'beezi-staging');
+  assert.equal(fresh.naming.syncCommand(), '$beezi-staging:sync');
+});
+
 test('a malformed baked apiBase is an error, not a silent drop to the default', () => {
   for (const apiBase of ['not-a-url', 'ftp://x/api', '/api', 'javascript:alert(1)', 7]) {
     const envJson = { present: true, value: { name: 'staging', apiBase } };
@@ -300,4 +319,24 @@ test('Codex\'s own roots are never namespaced', (t) => {
   withEnv(t, 'CODEX_HOME', undefined);
   assert.equal(codexHome(), path.join(os.homedir(), '.codex'));
   assert.equal(codexSessionsDir(), path.join(os.homedir(), '.codex', 'sessions'));
+});
+
+// ── the upload worker's files (lib/upload-worker.mjs, lib/upload-due.mjs) ─────────────────────
+// Root-level, NOT under state/: the checkpoint and the poisoned-state quarantine scan
+// state/<id>.json, so a due marker there would be read as a session's state, and pruneStale()
+// sweeps state/ at 14 days.
+
+test('the upload worker status and due markers live at the data root, outside state/', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beezi-upload-paths-'));
+  withEnv(t, 'BEEZI_CODEX_HOME', dir);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.equal(uploadWorkerStatusFile(), path.join(dir, 'upload-worker.json'));
+  assert.equal(uploadDueDir(), path.join(dir, 'upload-due'));
+  assert.equal(uploadDueFile('019a-session_1'), path.join(dir, 'upload-due', '019a-session_1.json'));
+});
+
+test('a due marker refuses a session id that could leave its directory', () => {
+  for (const bad of ['../escape', '', null, 'a/b', 'a\b']) {
+    assert.throws(() => uploadDueFile(bad), /invalid session id/);
+  }
 });

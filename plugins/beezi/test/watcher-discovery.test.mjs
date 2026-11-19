@@ -16,6 +16,9 @@ import { accountSession, TEST_KEY } from '../tools/account-fixtures.mjs';
 // one delta out into each of their queues. `linkedSessions` is therefore the seam that says
 // whether this machine is linked at all.
 const SESSION = accountSession(TEST_KEY, 'token');
+// Path A's checkpoints are local-only and queue for the accounts in the index (no credential read),
+// so the pass also asks the index: this is its answer, the same account, linked and tokenless.
+const ROW = { key: SESSION.key, email: SESSION.email, name: SESSION.name, tenantName: SESSION.tenantName, clientId: SESSION.clientId, status: 'linked' };
 
 
 // R2's discovery traps, one test each, plus the observation watermark's contract.
@@ -53,6 +56,7 @@ function passDeps(overrides) {
   const deps = {
     now: () => 1_000_000,
     linkedSessions: async () => [SESSION],
+    listAccounts: async () => [ROW],
     runCheckpoint: async (input, _deps, options) => {
       calls.checkpoints.push({ input, options });
       return { outcome: 'committed', enqueued: 1, flush: null, sessionErrors: [], skipped: {}, rateLimits: null, agents: {} };
@@ -62,7 +66,8 @@ function passDeps(overrides) {
     fetchCoverage: async () => new Map(),
     loadCoverageCheckpoints: () => ({ version: 1, sessions: {} }),
     loadLedger: () => ({ sessions: {}, unreadable: {} }),
-    readTrackingState: () => null,
+    // Linked at the epoch, so every rollout here is written after link (Path B's live cutoff).
+    readTrackingState: () => ({ linkedAt: '1970-01-01T00:00:00.000Z' }),
     isLiveTrackingAllowed: () => true,
     yieldControl: async () => { calls.yields += 1; },
     ...overrides,
@@ -395,6 +400,8 @@ test('15. an unlinked machine does no work and reports it, rather than erroring 
   writeRollout(m, { id: uuid(95), records: [parentMeta(uuid(95))] });
   const { deps, calls } = passDeps({
     linkedSessions: async () => [],
+    // Nothing in the index either: an account that is linked but tokenless is still captured local-only.
+    listAccounts: async () => [],
     runCheckpoint: async () => { throw new Error('must not run unlinked'); },
   });
   const out = await runWatchPass(deps, { sessionsDir: m.sessionsDir });
@@ -464,4 +471,151 @@ test('17. a child-scheduled root whose own file was not scanned stamps NO parent
   if (calls.checkpoints.length > 0) {
     assert.equal(calls.checkpoints[0].options.sweepSubagents, true, 'the root bills its children');
   }
+});
+
+// ── compressed rollouts (.jsonl.zst) ────────────────────────────────────────────────────────
+
+import zlib from 'node:zlib';
+import { readRolloutText } from '../lib/rollout-file.mjs';
+
+const zstdOn = typeof zlib.zstdCompressSync === 'function';
+
+function writeZstRollout(machine, { id, records, name = `rollout-2026-09-10T00-00-00-${id}.jsonl.zst` }) {
+  const dir = path.join(machine.sessionsDir, '2026', '09', '10');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, zlib.zstdCompressSync(Buffer.from(records.map((r) => JSON.stringify(r)).join('\n') + '\n')));
+  return file;
+}
+
+// The head reader the pass classifies with, routed through the shared rollout reader.
+const readRolloutHead = (file) => {
+  const text = readRolloutText(file);
+  return text ? [JSON.parse(text.split('\n')[0])] : [];
+};
+
+test('scanPass sees a .zst session', { skip: zstdOn ? false : 'zstd unavailable' }, async (t) => {
+  const m = makeMachine(t);
+  const id = uuid(40);
+  const file = writeZstRollout(m, { id, records: [parentMeta(id, '/zrepo')] });
+
+  const scan = await scanPass({ sessionsDir: m.sessionsDir }, { readRolloutHead });
+
+  assert.equal(scan.tops.size, 1);
+  assert.equal(scan.tops.get(id).transcriptPath, file);
+  assert.equal(scan.tops.get(id).cwd, '/zrepo');
+});
+
+test('scanPass keeps the plain file when the same id also exists as a newer .zst', { skip: zstdOn ? false : 'zstd unavailable' }, async (t) => {
+  const m = makeMachine(t);
+  const id = uuid(41);
+  const plain = writeRollout(m, { id, records: [parentMeta(id)] });
+  const z = writeZstRollout(m, { id, records: [parentMeta(id)] });
+  touch(plain, 1_000_000);
+  touch(z, 9_000_000);
+
+  const scan = await scanPass({ sessionsDir: m.sessionsDir }, { readRolloutHead });
+
+  assert.equal(scan.tops.get(id).transcriptPath, plain);
+});
+
+// A Node without zstd cannot read a .zst rollout: computeDelta throws ROLLOUT_UNREADABLE, the run
+// fails and records no observation, so the session would be retried every pass. The pass skips
+// .zst files before any stat or head read instead. `decompress: null` is rollout-file.mjs's own
+// "no zstd" seam; the bytes need not be real zstd, so this runs on every Node.
+test('scanPass skips .zst rollouts when this Node cannot decompress them', async (t) => {
+  const m = makeMachine(t);
+  const zid = uuid(42);
+  const pid = uuid(43);
+  const dir = path.join(m.sessionsDir, '2026', '09', '10');
+  fs.mkdirSync(dir, { recursive: true });
+  const z = path.join(dir, `rollout-2026-09-10T00-00-00-${zid}.jsonl.zst`);
+  fs.writeFileSync(z, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0, 0]));
+  const plain = writeRollout(m, { id: pid, records: [parentMeta(pid)] });
+  const heads = [];
+  const stats = [];
+  const fsSpy = { ...fs, statSync: (p, ...rest) => { stats.push(p); return fs.statSync(p, ...rest); } };
+  // A head reader that would classify anything as a top session: only the skip keeps .zst out.
+  const head = (file) => { heads.push(file); return [parentMeta(path.basename(file).endsWith('.zst') ? zid : pid)]; };
+
+  const scan = await scanPass({ sessionsDir: m.sessionsDir }, { readRolloutHead: head, decompress: null, fs: fsSpy });
+
+  assert.deepEqual([...scan.tops.keys()], [pid]);
+  assert.equal(scan.tops.get(pid).transcriptPath, plain);
+  assert.ok(!heads.includes(z) && !stats.includes(z), 'the .zst file is neither read nor stat-ed');
+  assert.equal(scan.scanned, 1);
+
+  // With a decompressor the same file is classified again.
+  const withZstd = await scanPass({ sessionsDir: m.sessionsDir }, { readRolloutHead: head, decompress: () => Buffer.alloc(0) });
+  assert.ok(withZstd.tops.has(zid));
+});
+
+test('17. an idle tick reads no credentials: no guard, no linkedSessions', async (t) => {
+  const m = makeMachine(t);
+  const reads = [];
+  const { deps } = passDeps({
+    pendingHistoryDue: async () => false,
+    runDuePendingHistory: async () => { reads.push('pendingHistory'); throw new Error('credential read'); },
+    hookMayProceed: () => { reads.push('guard'); throw new Error('credential read'); },
+    linkedSessions: async () => { reads.push('linkedSessions'); throw new Error('credential read'); },
+  });
+  const out = await runWatchPass(deps, { sessionsDir: m.sessionsDir });
+  assert.deepEqual(reads, []);
+  assert.equal(out.errors, 0);
+  assert.equal(out.checkpointed, 0);
+});
+
+test('18. a changed rollout triggers exactly one linkedSessions read', async (t) => {
+  const m = makeMachine(t);
+  writeRollout(m, { id: uuid(180), records: [parentMeta(uuid(180))] });
+  writeRollout(m, { id: uuid(181), records: [parentMeta(uuid(181))] });
+  let reads = 0;
+  const { deps } = passDeps({
+    linkedSessions: async () => { reads += 1; return [SESSION]; },
+  });
+  await runWatchPass(deps, { sessionsDir: m.sessionsDir });
+  assert.equal(reads, 1);
+});
+
+test('19. blocked environment + pending history due: no guard bypass, no runAudit, no runDuePendingHistory, no linkedSessions', async (t) => {
+  const m = makeMachine(t);
+  const seen = [];
+  const { deps, calls } = passDeps({
+    pendingHistoryDue: async () => true,
+    hookMayProceed: () => { seen.push('guard'); return false; },
+    linkedSessions: async () => { seen.push('linkedSessions'); return [SESSION]; },
+    runDuePendingHistory: async () => { seen.push('pendingHistory'); return []; },
+  });
+  const out = await runWatchPass(deps, { sessionsDir: m.sessionsDir });
+  assert.equal(out.reason, 'environment-blocked');
+  assert.deepEqual(seen, ['guard']);
+  assert.equal(calls.audits.length, 0);
+});
+
+test('20. pending history due and guard passes: the retry runs once, after the guard', async (t) => {
+  const m = makeMachine(t);
+  const seen = [];
+  const { deps } = passDeps({
+    pendingHistoryDue: async () => true,
+    hookMayProceed: () => { seen.push('guard'); return true; },
+    linkedSessions: async () => { seen.push('linkedSessions'); return [SESSION]; },
+    runDuePendingHistory: async () => { seen.push('pendingHistory'); return []; },
+  });
+  await runWatchPass(deps, { sessionsDir: m.sessionsDir });
+  assert.deepEqual(seen, ['guard', 'linkedSessions', 'pendingHistory']);
+});
+
+test('21. work present + guard blocked: environment-blocked, no checkpoint, no linkedSessions', async (t) => {
+  const m = makeMachine(t);
+  writeRollout(m, { id: uuid(210), records: [parentMeta(uuid(210))] });
+  let linked = 0;
+  const { deps, calls } = passDeps({
+    pendingHistoryDue: async () => false,
+    hookMayProceed: () => false,
+    linkedSessions: async () => { linked += 1; return [SESSION]; },
+  });
+  const out = await runWatchPass(deps, { sessionsDir: m.sessionsDir });
+  assert.equal(out.reason, 'environment-blocked');
+  assert.equal(linked, 0);
+  assert.equal(calls.checkpoints.length, 0);
 });

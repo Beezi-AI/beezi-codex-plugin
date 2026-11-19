@@ -13,9 +13,11 @@ process.env.BEEZI_CODEX_HOME = TEST_HOME;
 process.on('exit', () => { try { fs.rmSync(TEST_HOME, { recursive: true, force: true }); } catch { /* best-effort */ } });
 
 const { performLogin, openBrowser } = await import('../lib/login.mjs');
-const { trackingStateFile, auditLedgerFile } = await import('../lib/paths.mjs');
+const { trackingStateFile, auditLedgerFile, sessionStartCacheFile } = await import('../lib/paths.mjs');
+const { runSessionStart } = await import('../lib/session-start.mjs');
 const { addAccount, listAccounts } = await import('../lib/accounts.mjs');
 const { TEST_KEY, fakeKeyring } = await import('../tools/account-fixtures.mjs');
+const { sessionAnonymization } = await import('../lib/anonymization.mjs');
 
 // Enough of the flow to reach the browser step and past it, with nothing touching the network.
 //
@@ -181,7 +183,6 @@ test('an already-linked login refreshes the tracking cache from the stored sessi
   assert.equal(result.key, KEY);
   const tracking = JSON.parse(fs.readFileSync(trackingStateFile(KEY), 'utf-8'));
   assert.equal(tracking.trackingMode, 'live');
-  assert.equal(tracking.backfillCompleted, true);
   assert.equal(tracking.identity, 'existing-client', 'the stored client keeps the account, so it keeps the state');
 });
 
@@ -355,6 +356,100 @@ test('a stored token the portal REFUSES still re-arms the account', async () => 
   assert.equal(result.account.clientId, 'client-123', 'the client just registered replaces the refused one');
 });
 
+// ─── the cached "link was rejected" verdict SessionStart prints from ─────────
+
+// What the upload worker leaves for an account whose token the portal refused (lib/session-start-upload.mjs).
+function cacheRefusal(key, clientId) {
+  fs.mkdirSync(path.dirname(sessionStartCacheFile(key)), { recursive: true });
+  fs.writeFileSync(sessionStartCacheFile(key), JSON.stringify({
+    version: 1, checkedAt: 1793872800000, verdict: 'rejected', clientId, who: null,
+  }));
+}
+const cachedVerdict = (key) => JSON.parse(fs.readFileSync(sessionStartCacheFile(key), 'utf-8'));
+
+// Everything SessionStart would otherwise reach for on its own: billing, git, the app-server probe.
+const quietStart = {
+  resolveSource: () => 'openai_api_key',
+  readBillingConfig: () => null,
+  writeBillingConfig: () => {},
+  isStale: () => false,
+  readChatgptAuth: () => null,
+  readAccountViaAppServer: async () => ({ ok: false, reason: 'unavailable' }),
+  gitImpl: () => { throw new Error('not a git repository'); },
+};
+
+test('a re-login of a refused account clears the cached refusal, so the next start says nothing of it', async () => {
+  const KEY = 'cccc3333';
+  await addAccount({ key: KEY, email: 'refused@example.com', name: 'Dev', clientId: 'old-client' });
+  cacheRefusal(KEY, 'old-client');
+
+  const result = await performLogin(loginDeps({
+    whoami: async (session) => (session.token === 'already-stored'
+      ? { valid: false }
+      : { valid: true, name: 'Dev', email: 'refused@example.com' }),
+    getCredentials: storedSession('old-client', 'already-stored', KEY),
+  }));
+
+  assert.equal(result.outcome, 'relinked');
+  assert.deepEqual([cachedVerdict(KEY).verdict, cachedVerdict(KEY).clientId, cachedVerdict(KEY).checkedAt], ['ok', 'client-123', 1793872800000]);
+  const message = await runSessionStart({ session_id: 'after-relink', cwd: null }, {
+    ...quietStart,
+    listAccounts: async () => (await listAccounts()).filter((row) => row.key === KEY),
+    markUploadDue: () => null,
+  });
+  assert.doesNotMatch(message, /rejected/);
+  assert.match(message, /^Beezi ✓ refused@example\.com/);
+});
+
+// A dead grant leaves `reauth_required` in auth-state.json (the worker's renewal, or login's own
+// read of the old credentials), and SessionStart reads that BEFORE the cache: the re-arm must
+// record the account ready again, or the next start still says the link was rejected.
+const authStateOf = (key) => JSON.parse(fs.readFileSync(path.join(path.dirname(sessionStartCacheFile(key)), 'auth-state.json'), 'utf-8'));
+
+test('re-arming a dead grant records the account ready, so the next start reports it', async () => {
+  const KEY = 'eeee5555';
+  await addAccount({ key: KEY, email: 'revoked@example.com', name: 'Dev', clientId: 'old-client' });
+  cacheRefusal(KEY, 'old-client');
+  fs.writeFileSync(path.join(path.dirname(sessionStartCacheFile(KEY)), 'auth-state.json'),
+    JSON.stringify({ lastState: 'reauth_required', lastReason: 'invalid_grant', at: 1 }));
+
+  const result = await performLogin(loginDeps({
+    getAuthentication: async () => ({ state: 'reauth_required', reason: 'invalid-grant' }),
+    whoami: async () => ({ valid: true, name: 'Dev', email: 'revoked@example.com' }),
+  }));
+
+  assert.equal(result.outcome, 'relinked');
+  assert.deepEqual([authStateOf(KEY).lastState, authStateOf(KEY).lastReason], ['ready', 'ok']);
+  const message = await runSessionStart({ session_id: 'after-relink', cwd: null }, {
+    ...quietStart,
+    listAccounts: async () => (await listAccounts()).filter((row) => row.key === KEY),
+    markUploadDue: () => null,
+  });
+  assert.doesNotMatch(message, /rejected/);
+  assert.doesNotMatch(message, /not linked/);
+  assert.match(message, /^Beezi ✓ revoked@example\.com/);
+});
+
+test('a new link records the account ready', async () => {
+  const result = await performLogin(loginDeps({ whoami: async () => ({ valid: true, name: 'New', email: 'brand-new@example.com' }) }));
+  assert.equal(result.outcome, 'linked');
+  assert.deepEqual([authStateOf(result.key).lastState, authStateOf(result.key).lastReason], ['ready', 'ok']);
+});
+
+test('an already-linked re-login the portal answers clears a cached refusal too', async () => {
+  const KEY = 'dddd4444';
+  await addAccount({ key: KEY, email: 'healthy@example.com', name: 'Dev', clientId: 'existing-client' });
+  cacheRefusal(KEY, 'existing-client');
+
+  const result = await performLogin(loginDeps({
+    whoami: async () => ({ valid: true, name: 'Dev', email: 'healthy@example.com' }),
+    getCredentials: storedSession('existing-client', 'already-stored', KEY),
+  }));
+
+  assert.equal(result.outcome, 'already-linked');
+  assert.deepEqual([cachedVerdict(KEY).verdict, cachedVerdict(KEY).clientId], ['ok', 'existing-client']);
+});
+
 test('a check-in that throws never strands a completed sign-in', async () => {
   // The credentials are already stored by the time this runs. It is exactly the position whoami
   // was in when an unsettled request stranded a finished login, so it gets the same guarantee.
@@ -376,6 +471,77 @@ test('a check-in that throws does not break the already-linked report either', a
   }));
   assert.equal(result.outcome, 'already-linked');
   assert.equal(result.account.name, 'Dev');
+});
+
+// ─── the sessions used right after whoami carry the block it just answered ───
+//
+// The check-in and the unlink run before any stored row has the fresh anonymization block, so an
+// anonymized workspace would otherwise receive the raw email and host from the sign-in itself.
+
+const ANON_BLOCK = { tenantId: 'T-anon', kinds: { repos: true, branches: true, sessions: true, hosts: true, accounts: true }, key: 'ab'.repeat(32), machineName: 'amber-fox' };
+const anonWhoami = (email) => async () => ({
+  valid: true, name: 'Dev', email, tenantId: 'T-anon', tenants: null, anonymization: ANON_BLOCK,
+});
+
+test('a fresh link checks in with the anonymization block whoami answered', async () => {
+  const sync = syncSpy();
+  const result = await performLogin(loginDeps({ whoami: anonWhoami('anon-new@example.com'), syncAccountIfNeeded: sync }));
+  assert.equal(result.outcome, 'linked');
+  assert.equal(sync.calls.length, 1);
+  assert.equal(sync.calls[0].session.token, 'at');
+  assert.deepEqual(sessionAnonymization(sync.calls[0].session), ANON_BLOCK);
+});
+
+test('an already-linked re-login unlinks and checks in with the fresh block, not the stale row', async () => {
+  const KEY = 'abab0001';
+  await addAccount({ key: KEY, email: 'anon-held@example.com', name: 'Dev', clientId: 'existing-client' });
+  const sync = syncSpy();
+  const unlinked = [];
+
+  const result = await performLogin(loginDeps({
+    whoami: anonWhoami('anon-held@example.com'),
+    getCredentials: storedSession('existing-client', 'already-stored', KEY),
+    unlinkMachine: async (session) => { unlinked.push(session); return true; },
+    syncAccountIfNeeded: sync,
+  }));
+
+  assert.equal(result.outcome, 'already-linked');
+  assert.equal(unlinked.length, 1);
+  assert.equal(unlinked[0].token, 'at', 'the grant handed back is the one just minted');
+  assert.equal(unlinked[0].clientId, 'client-123');
+  assert.deepEqual(sessionAnonymization(unlinked[0]), ANON_BLOCK);
+  assert.equal(sync.calls[0].session.token, 'already-stored');
+  assert.deepEqual(sessionAnonymization(sync.calls[0].session), ANON_BLOCK);
+});
+
+test('a re-armed account checks in with the fresh block', async () => {
+  const KEY = 'abab0002';
+  await addAccount({ key: KEY, email: 'anon-rearm@example.com', name: 'Dev', clientId: 'old-client' });
+  const sync = syncSpy();
+
+  const result = await performLogin(loginDeps({
+    whoami: anonWhoami('anon-rearm@example.com'),
+    getCredentials: async () => { throw new Error('keyring locked'); },
+    syncAccountIfNeeded: sync,
+  }));
+
+  assert.equal(result.outcome, 'relinked');
+  assert.equal(sync.calls[0].session.token, 'at');
+  assert.deepEqual(sessionAnonymization(sync.calls[0].session), ANON_BLOCK);
+});
+
+test('a whoami without a block keeps the block the row already stores', async () => {
+  const KEY = 'abab0003';
+  await addAccount({ key: KEY, email: 'anon-kept@example.com', name: 'Dev', clientId: 'old-client', anonymization: ANON_BLOCK });
+  const sync = syncSpy();
+
+  await performLogin(loginDeps({
+    whoami: async () => ({ valid: true, name: 'Dev', email: 'anon-kept@example.com' }),
+    getCredentials: async () => { throw new Error('keyring locked'); },
+    syncAccountIfNeeded: sync,
+  }));
+
+  assert.deepEqual(sessionAnonymization(sync.calls[0].session), ANON_BLOCK);
 });
 
 test('openBrowser refuses a non-http(s) URL instead of handing it to a shell', async () => {

@@ -2,7 +2,7 @@
 
 A Codex plugin that (1) drafts and creates tickets on your board (Jira / Azure DevOps) or in Beezi
 via the Beezi MCP server, and (2) hooks into Codex session lifecycle events (`SessionStart`,
-`PostToolUse`, `SubagentStart`, `SubagentStop`, `Stop`) to report per-branch token-usage analytics
+`PostToolUse`, `PermissionRequest`, `SubagentStart`, `SubagentStop`, `Stop`) to report per-branch token-usage analytics
 to every Beezi account linked on this machine.
 
 This is the Codex port of the Claude Code `beezi` plugin. The auth, MCP stdio bridge, and reporting
@@ -36,11 +36,15 @@ Codex's own MCP OAuth is not used: it only covers streamable-HTTP servers, and i
 token in Codex's store while the analytics hooks read `~/.beezi-codex/credentials.json` — so the machine
 would have to be linked twice.
 
-After the browser sign-in, an account in several workspaces is asked one question, "Where should
-analytics from this machine go?": each workspace (described with how many past sessions go there),
-"Several workspaces…" (pick two or more; everything goes to each), or "Let me choose per repo",
-which goes on to a question per repo and folder. With two workspaces it is a choice, and several
-are named under Other; with more, Codex asks it as one sentence with a numbered list.
+After the browser sign-in, the login skill detects the plan without asking, shows the summary of
+this machine's past sessions and asks one question, "What should it track?": **Everything**, or
+**Let me choose** to pick the repos and folders. For an account in several workspaces the question is
+"Where should they go?": everything to one workspace, to both (or **Several workspaces…** with more
+than two), or **Let me choose** to pick repos for each workspace. The answer is the consent: past
+sessions from what you track upload in the background, except to a workspace whose owner chose
+never to upload them. The flow then turns crash reports on unless you already chose, and its last
+lines say what is on, or that `/hooks` still needs your trust. An account that already chose on this
+machine is not asked again.
 
 Once signed in, every new Codex thread starts with a short banner: the account you're signed in
 as, its workspaces, and where this folder's analytics go (or that it has no rule yet). It needs the
@@ -102,7 +106,9 @@ the launcher, which changes the entries.
 
 An untrusted hook simply does not run, and Codex itself reports nothing. Skipping `SubagentStart` /
 `SubagentStop`, for example, still bills subagent tokens (the parent's checkpoint does that) but
-loses every spawned agent's name and its span on the timeline.
+loses every spawned agent's name and its span on the timeline. Skipping `PermissionRequest` loses
+only the approval waits: no `waiting_user` / `command_approval` period is recorded, and the time
+shows as ordinary work or idle instead. Nothing reports that either.
 
 #### The trust reminder
 
@@ -187,8 +193,9 @@ captured ChatGPT plan.
 **To remove one**, the `logout` skill logs out a named account or every account at once and reports
 the outcome for each. With only one account linked, it logs that one out in a single step.
 
-Each account and workspace has its own history import. Login and sync ask where past sessions with
-no rule should go before uploading them; with nothing to ask, sync goes straight to the upload.
+Each account and workspace has its own history upload. Login and sync ask where past sessions with
+no rule should go, then show what an upload would send. Each workspace's owner chooses whether past
+sessions ask first, upload without asking, or start from today.
 Two users of the same workspace can both link the machine; if both send to that workspace, it
 counts the same sessions twice.
 
@@ -248,7 +255,8 @@ behavior and send no tenant header.
 
 ### Crash reports
 
-Crash reporting starts **Off**. Change it through Settings → Crash reports:
+Terminal setup and the login skill turn crash reports on, in **Correlate** mode, unless you already
+chose a setting (`telemetry.mjs default`). Change it through Settings → Crash reports:
 
 | Mode | What it sends |
 | --- | --- |
@@ -263,6 +271,29 @@ endpoint without credentials or machine headers, so authentication failures can 
 The MCP server flushes in the background, with a short attempt at Stop; undelivered reports expire
 after 14 days. Correlation binds a random installation ID using the default linked account when
 usable, otherwise another linked account. Logging out the last account rotates that ID.
+
+## Anonymization
+
+A workspace can hide any of five kinds: **folder and repository names**, **branch names**,
+**computer name**, **account email** and **Session titles**. A hidden name is replaced on this
+machine, before anything is sent, with a made-up value of the form `anon:<kind>:<hex>`: an HMAC-SHA256
+under the key on that workspace's anonymization settings, computed on this machine. Beezi stores only
+the made-up name. The first request after sign-in, or after a settings change, can carry the computer
+name, which Beezi hashes on arrival.
+
+With Session titles on, session titles, error messages and subagent names are not sent at all.
+
+Without the workspace's key on this machine, a hidden kind is never sent raw: live reports for that
+workspace are dropped, and sync stops with a line asking you to sign in again.
+
+Past sessions follow the workspace owner's choice. Login, sync and the setup wizard show what an
+upload would send — which kinds are sent as they are and which the workspace hides. A workspace that
+asks first uploads nothing until you say yes: in sync that is "Upload now"; at login and in the setup
+wizard the answer to the tracking question is the yes, for the repos and folders you track. A
+workspace that uploads without asking shows the summary as a notice and uploads, audit workspaces
+too. An upload hides the kinds the workspace hides when it is sent, so a kind the owner turned off
+after the summary goes up as it is. An upload that cannot reach Beezi to check those settings sends
+nothing; the sessions wait and upload on a later retry.
 
 ## Updating
 
@@ -310,6 +341,15 @@ still carry an older version's script paths has them rewritten to the launcher f
 session afterwards, so that upgrade — and only that one — asks for trust again in `/hooks`. See
 "Analytics needs the hooks installed and trusted" above.
 
+**0.27.0 asks for trust once more, for `PostToolUse` only.** That entry now matches the shell tool
+by name (`Bash|shell|shell_command|exec_command|local_shell`) instead of every tool, so its hash
+changes. Trust it again in `/hooks`; the other entries are untouched.
+
+**Uploads run in the background.** From 0.27.0 the hooks only save to disk; one background process
+per data root (`node …/scripts/upload-worker.mjs`) signs in once and uploads. It writes its state
+to `~/.beezi-codex/upload-worker.json` (`outcome`, `lastRunAt`, `retryAfterAt`). A report waits on
+disk until the server confirms it, so a killed upload is sent again by the next run.
+
 ## Entry points
 
 Codex has no per-plugin slash commands ([openai/codex#13893](https://github.com/openai/codex/issues/13893)),
@@ -323,7 +363,7 @@ exist.
 
 | Skill | Covers |
 | --- | --- |
-| `login` | Link a Beezi account and choose where its analytics go |
+| `login` | Link a Beezi account and choose what it tracks |
 | `settings` | Workspace rules, New folders, account health/default, plan refresh and crash reports |
 | `logout` | Log one account, or every one, out and drop its stored credentials |
 | `analytics-hooks` | Install, repair, remove, or check the analytics hooks (never asks you to run the command yourself) |
@@ -337,19 +377,23 @@ Two flows are MCP tools rather than skills, because they have to run in the serv
 
 Each skill runs a script under `scripts/`; those stay directly runnable from a terminal —
 `login.mjs`, `accounts.mjs [list|use <account>]`, `logout.mjs [--list|--account <a>|--all]`,
-`settings.mjs`, `workspace.mjs`, `telemetry.mjs [status|correlate|on|anonymous|off]`,
+`settings.mjs`, `workspace.mjs`, `telemetry.mjs [status|correlate|on|anonymous|off|default]`
+(`default` turns on Correlate only where no choice was made),
 `hooks.mjs [install|uninstall|status]`, `track.mjs`, `billing-capture.mjs --from-codex`,
 `release-notes.mjs [all|<version>]`.
-`setup.mjs` asks the login skill's questions in the terminal instead of a Codex thread, starting
-with the same single "Where should analytics from this machine go?"; the
-one-line installers run it after installing the plugin. Its questions are colourful arrow-key
-menus (↑/↓, then Enter), with typed numbers as the fallback where keys cannot be read;
-`NO_COLOR` turns the colours off.
+`setup.mjs` runs the login skill's flow in the terminal instead of a Codex thread, with the same
+one tracking question; the one-line installers run it after installing the plugin. Its question is
+an arrow-key menu (↑/↓, then Enter; Space ticks in a tick list), with typed numbers as the fallback
+where keys cannot be read; `NO_COLOR` turns the colours off.
 
 ## How analytics work
 
 Codex writes one rollout transcript per session at
-`~/.codex/sessions/YYYY/MM/DD/rollout-<ISO>-<sessionId>.jsonl`. Each line is
+`~/.codex/sessions/YYYY/MM/DD/rollout-<ISO>-<sessionId>.jsonl`. Codex compresses rollouts older
+than 7 days (by mtime) to `rollout-*.jsonl.zst` and deletes the plain file; resuming a session
+decompresses it back. The plugin reads both. Reading `.zst` needs `zlib.zstdDecompressSync`
+(Node 22.15+ or 23.8+; Node 23.0-23.7 have none); on an older Node those sessions are skipped, and
+sync and the past-sessions upload print how many. Each line is
 `{ timestamp, type, payload }` with types `session_meta`, `turn_context`, `response_item`, and
 `event_msg`.
 
@@ -439,6 +483,18 @@ Codex writes one rollout transcript per session at
   - `duration_sec` is a **union** of wall-clock intervals, not a sum: the parent blocks in
     `wait_agent` while its agents run, so they describe the same seconds. Summing them turned 431s of
     real time into 1117s.
+- **Approval waits and plans.** The `PermissionRequest` hook (5 s timeout) records one marker per
+  approval prompt in `~/.beezi-codex/state/<sessionId>.perm.jsonl`; the timeline turns each into a
+  `waiting_user` / `command_approval` period that ends when execution starts (exec), the patch
+  completes (apply_patch), the turn aborts ("No") or the main thread next does real work, whichever
+  comes first. A period under 1 s is not counted. Nothing is counted when
+  `approval_policy` is `never`, in bypass mode, when an automatic reviewer rather than you handles
+  approvals, or for subagent threads.
+  Markers are local and kept 35 days (longer than the 30-day sync window); a sync after they
+  are pruned, or on another machine, has no approval periods. A plan accepted with "Yes, clear
+  context" starts a new Codex thread; the plugin matches it to the plan session (same cwd, plan
+  text, within 6 hours), appends the `plan_approval` wait to the old session's timeline and
+  re-posts it once from the new session. `docs/timeline-statuses.md` has the evidence rules.
 
 The report fields and idempotency contract are shared with the Claude plugin, so the server upserts
 are identical. Subagent segments scope the id by agent —
@@ -513,7 +569,7 @@ and the account id are ever captured — **no token ever leaves the machine**, a
    **That rule applies to this tier only.** A tier-1 reading is live and carries no expiry; applying
    the rule to it would downgrade a correct plan to `unknown` and re-nudge the user forever.
 
-3. **The user's own answer** — the login skill's plan-capture step, recorded as `selfReported`, which nothing
+3. **The user's own answer** — set in the settings skill, recorded as `selfReported`, which nothing
    automatic overwrites. Reached only when neither tier above named a plan.
 
 The account id and email are persisted into `billing.json` alongside the plan, and read back from
@@ -526,8 +582,8 @@ Pro split: the $200 tier kept the name `pro` and became 20×, and the new $100 5
 `prolite`. Anything left unmapped normalizes to `unknown`, which never settles — so the
 "refresh your plan" nudge would fire on every session with no way for the user to end it.
 
-Both history paths — the login skill's one-time import and the repeatable `sync` — reach back
-**30 days** and no further. A rollout older than that is skipped with a visible count and is never
+Both history paths — the login skill's upload after the tracking question, and the repeatable
+`sync` — reach back **30 days** and no further. A rollout older than that is skipped with a visible count and is never
 picked up by a later run; the window is shared deliberately, so a session cannot be in scope for
 one command and out of scope for the other.
 
@@ -543,11 +599,12 @@ sessions that started before 2026-09-11 keep their subagents back, because live 
 agent ids were canonicalized may carry a different `agent_id`. Before 0.16.0 a sync sent no
 subagents at all, so the first sync after upgrading uploads the ones it left behind.
 
-New or unfinished historical backfills register and snapshot the current ChatGPT account before
-upload, then attach its `account_uuid` to every imported report, including subagent reports. This
-attributes history to the account active during the import; it does not reconstruct the plan or
-account that was active when each session ran. If no subscription account ID is available, the
-reports are sent without one.
+Past sessions go up only after a yes to the question login or sync showed, or with a notice when the
+workspace's owner chose upload without asking. That upload registers
+and snapshots the current ChatGPT account first, then attaches its `account_uuid` to every report it
+sends, including subagent reports. This attributes history to the account active at the upload; it
+does not reconstruct the plan or account that was active when each session ran. If no subscription
+account ID is available, the reports are sent without one.
 
 **Known limitation:** Codex's third-party providers are configured in `~/.codex/config.toml`
 (`model_provider` / `env_key`), invisible to the environment. Parsing it would need a TOML
@@ -557,7 +614,7 @@ machine on a custom provider with a leftover ChatGPT login resolves as `subscrip
 ## Client identity
 
 Every request carries an `X-Beezi-Agent: codex` header, and this machine's OAuth client registers as
-`Beezi Codex plugin — <hostname>`, so the Beezi API attributes Codex machines and analytics
+`Beezi Codex plugin`, with no hostname, so the Beezi API attributes Codex machines and analytics
 distinctly from the Claude Code plugin.
 
 ## Configuration
