@@ -56,7 +56,7 @@ export const BackfillHalt = Object.freeze({
 export const isKeyMissing = (result) =>
   result.reason === BackfillHalt.ANONYMIZATION_KEY_MISSING || result.halt === BackfillHalt.ANONYMIZATION_KEY_MISSING;
 
-export const KEY_MISSING_MESSAGE = 'Beezi: this workspace is anonymized but this machine has no key yet. '
+export const KEY_MISSING_MESSAGE = 'Beezi: this workspace receives de-identified data but this machine has no key yet. '
   + 'Sign in to Beezi again (login skill); if this repeats, contact your workspace admin.';
 
 const wireBytes = (reports, timelines = []) =>

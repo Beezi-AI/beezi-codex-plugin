@@ -165,7 +165,7 @@ function workspaceType(target) {
   return t == null || t.type == null ? null : t.type;
 }
 
-const ANONYMIZED_LINE = 'Beezi: this workspace is anonymized.';
+const ANONYMIZED_LINE = 'Beezi: this workspace receives de-identified data.';
 
 const isAnonymizedTarget = (target) => kindsOf(sessionAnonymization(target)).length > 0;
 

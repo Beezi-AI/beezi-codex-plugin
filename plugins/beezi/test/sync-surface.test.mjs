@@ -125,7 +125,7 @@ test('isKeyMissing reads the stop from the check-in reason and from the upload h
 test('the missing-key line sends the user to sign in again, then to their admin', () => {
   assert.equal(
     KEY_MISSING_MESSAGE,
-    'Beezi: this workspace is anonymized but this machine has no key yet. '
+    'Beezi: this workspace receives de-identified data but this machine has no key yet. '
       + 'Sign in to Beezi again (login skill); if this repeats, contact your workspace admin.',
   );
 });
